@@ -25,6 +25,8 @@ import (
 	"github.com/containerd/containerd"
 	"github.com/containerd/containerd/api/services/tasks/v1"
 	"github.com/containerd/containerd/api/types/task"
+	"github.com/containerd/containerd/oci"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/smartystreets/goconvey/convey"
 
 	"Ascend-device-plugin/pkg/duplicatedetector/types"
@@ -236,12 +238,34 @@ func TestParseSingleContainerUnknownStatus(t *testing.T) {
 	mockClient := &ociClient{client: &containerd.Client{}}
 	mtc := &mockTasksClient{}
 	response := &tasks.GetResponse{Process: &task.Process{Status: task.Status_UNKNOWN}}
+	container := &unknownStatusContainer{}
 	patch := gomonkey.ApplyMethodReturn(mockClient.client, "TaskService", mtc).
-		ApplyMethodReturn(mtc, "Get", response, nil)
+		ApplyMethodReturn(mtc, "Get", response, nil).
+		ApplyMethodReturn(mockClient.client, "LoadContainer", container, nil)
 	defer patch.Reset()
-	if _, err := mockClient.ParseSingleContainer(context.Background(), "unknown-container"); err == nil {
-		t.Fatal("unknown task status must not be treated as device free")
+	info, err := mockClient.ParseSingleContainer(context.Background(), "unknown-container")
+	if err != nil {
+		t.Fatalf("unknown task status must not fail the whole snapshot: %v", err)
 	}
+	if info == nil || len(info.Devices) != 2 || info.Devices[0] != 4 || info.Devices[1] != 5 {
+		t.Fatalf("unknown container must keep its devices counted: %+v", info)
+	}
+}
+
+type unknownStatusContainer struct {
+	containerd.Container
+}
+
+func (u *unknownStatusContainer) ID() string {
+	return "unknown-container"
+}
+
+func (u *unknownStatusContainer) Spec(context.Context) (*oci.Spec, error) {
+	return &oci.Spec{Process: &specs.Process{Env: []string{"ASCEND_VISIBLE_DEVICES=4,5"}}}, nil
+}
+
+func (u *unknownStatusContainer) Labels(context.Context) (map[string]string, error) {
+	return map[string]string{"io.kubernetes.pod.name": "unknown-pod"}, nil
 }
 
 type mockTasksClient struct {

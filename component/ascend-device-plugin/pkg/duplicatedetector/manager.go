@@ -36,6 +36,8 @@ var (
 	managerLock sync.RWMutex
 )
 
+const occupancyRefreshInterval = 5 * time.Second
+
 // CheckDuplicateDevices checks for duplicate NPU devices and logs the results
 func CheckDuplicateDevices(ctx context.Context, config *types.DetectorConfig) {
 	once.Do(func() {
@@ -68,7 +70,7 @@ func DeviceHolders(deviceIDs []int) (map[int][]string, bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := current.refreshContainers(ctx); err != nil {
+	if err := current.refreshThrottled(ctx); err != nil {
 		hwlog.RunLog.Errorf("failed to refresh device occupancy: %v", err)
 		return nil, false
 	}
@@ -95,6 +97,7 @@ type Manager struct {
 	cache       *cache.ContainerCache
 	isRunning   bool
 	refreshLock sync.Mutex
+	lastRefresh time.Time
 }
 
 // NewManager creates a new duplicate detection Manager
@@ -157,12 +160,24 @@ func (m *Manager) refreshContainers(ctx context.Context) error {
 	return m.scanAllContainers(ctx)
 }
 
+// refreshThrottled rescans at most every occupancyRefreshInterval; the event watcher keeps the
+// cache current in between, so per-request callers no longer trigger a full runtime scan each.
+func (m *Manager) refreshThrottled(ctx context.Context) error {
+	m.refreshLock.Lock()
+	defer m.refreshLock.Unlock()
+	if time.Since(m.lastRefresh) < occupancyRefreshInterval {
+		return nil
+	}
+	return m.scanAllContainers(ctx)
+}
+
 func (m *Manager) scanAllContainers(ctx context.Context) error {
 	hwlog.RunLog.Info("initializing duplicate NPU device detector...")
 	result, err := m.client.ParseAllContainers(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to parse containers: %w", err)
 	}
+	m.lastRefresh = time.Now()
 	duplicates := m.cache.StoreAllAndFindDuplicates(result)
 	for _, dup := range duplicates {
 		m.logDuplicate(dup)

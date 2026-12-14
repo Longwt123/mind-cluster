@@ -468,6 +468,7 @@ func (ps *PluginServer) getOldestPod(pods []v1.Pod) *v1.Pod {
 		hwlog.RunLog.Errorf("update pod %s failed, err: %v", oldest.Name, err)
 		return nil
 	}
+	ps.markPodConsumed(oldest.UID)
 	return oldest
 }
 
@@ -1004,7 +1005,7 @@ func (ps *PluginServer) doWithVolcanoSchedule(requestDevices []string) ([]string
 		hwlog.RunLog.Warnf("no pod passed the filter, request device: %v, retry: %d", requestDevices, i)
 		time.Sleep(time.Second)
 	}
-	oldestPod := ps.getOldestPod(filteredPods)
+	oldestPod := ps.getOldestPod(ps.dropConsumedPods(filteredPods))
 	ps.podLock.Unlock()
 	if oldestPod == nil {
 		return nil, "", nil, fmt.Errorf("not get valid pod")
@@ -1495,7 +1496,8 @@ func (ps *PluginServer) Allocate(ctx context.Context, requests *v1beta1.Allocate
 		if allocatedPod != nil {
 			allocatedPodUID = allocatedPod.UID
 		}
-		if guardErr := ps.guardDeviceAllocation(finalVisibleDevices, allocatedPodUID); guardErr != nil {
+		if guardErr := ps.guardDeviceAllocation(finalVisibleDevices, allocatedPodUID,
+			requestSignature(rqt.DevicesIDs)); guardErr != nil {
 			hwlog.RunLog.Error(guardErr)
 			ps.rollbackVolcanoAllocation(allocatedPod)
 			return nil, guardErr

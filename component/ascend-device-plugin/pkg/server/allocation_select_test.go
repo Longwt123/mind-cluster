@@ -170,6 +170,40 @@ func TestDoWithVolcanoScheduleSkipsReservedCandidate(t *testing.T) {
 	}
 }
 
+func TestDoWithVolcanoScheduleSkipsConsumedCandidate(t *testing.T) {
+	prepareSelection(t)
+	pods := []v1.Pod{
+		selectPod("consumed", api.Ascend910+"-0", "100"),
+		selectPod("pending", api.Ascend910+"-1", "200"),
+	}
+	ps := selectServer(t, pods)
+	ps.markPodConsumed("uid-consumed")
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-5"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if chosen == nil || chosen.Name != "pending" {
+		t.Fatalf("consumed candidate must be skipped, got %v", chosen)
+	}
+}
+
+func TestDoWithVolcanoScheduleMarksPickedPodConsumed(t *testing.T) {
+	prepareSelection(t)
+	ps := selectServer(t, []v1.Pod{selectPod("batch-0", api.Ascend910+"-0", "100")})
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-0"})
+	if err != nil || chosen == nil {
+		t.Fatalf("unexpected result: chosen=%v err=%v", chosen, err)
+	}
+	if !ps.podConsumed(chosen.UID) {
+		t.Fatal("picked pod must not be a candidate for the next Allocate call")
+	}
+	if _, _, again, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-0"}); err == nil && again != nil {
+		t.Fatalf("consumed pod was handed out twice: %v", again.Name)
+	}
+}
+
 func TestAllocateKeepsPodDeviceAnnotation(t *testing.T) {
 	prepareSelection(t)
 	common.ParamOption.RealCardType = api.Ascend910A

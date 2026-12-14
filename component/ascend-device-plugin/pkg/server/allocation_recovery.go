@@ -73,6 +73,7 @@ func validateRecoveredDevices(ps *PluginServer, pod *v1.Pod, kltDevices, realDev
 			pod.Namespace, pod.Name, len(kltDevices), len(realDevices))
 	}
 	podKey := pod.Namespace + "/" + pod.Name
+	// Index pairing after sorting is a heuristic: the annotations carry device sets, not per-container pairs.
 	for i, kltDevice := range kltDevices {
 		realDevice := realDevices[i]
 		if _, ok := validDevices[kltDevice]; !ok {

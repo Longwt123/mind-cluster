@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"Ascend-device-plugin/pkg/duplicatedetector/cache"
 	"Ascend-device-plugin/pkg/duplicatedetector/types"
@@ -57,12 +58,21 @@ func TestDeviceHoldersReadiness(t *testing.T) {
 		t.Fatalf("unexpected holders=%v ready=%v", holders, ready)
 	}
 	if client.calls != 2 {
-		t.Fatalf("expect one scan per query, got %d total calls", client.calls)
+		t.Fatalf("expect one scan for the first successful query, got %d total calls", client.calls)
 	}
 
+	// queries inside the throttle window reuse the snapshot instead of rescanning the runtime
 	client.containers = nil
 	holders, ready = DeviceHolders([]int{0})
-	if !ready || len(holders[0]) != 0 {
-		t.Fatalf("stale holder survived refresh: holders=%v ready=%v", holders, ready)
+	if !ready || len(holders[0]) != 1 || client.calls != 2 {
+		t.Fatalf("throttled query must reuse the snapshot: holders=%v ready=%v calls=%d", holders, ready, client.calls)
+	}
+
+	managerLock.Lock()
+	manager.lastRefresh = time.Time{}
+	managerLock.Unlock()
+	holders, ready = DeviceHolders([]int{0})
+	if !ready || len(holders[0]) != 0 || client.calls != 3 {
+		t.Fatalf("expired snapshot must be rescanned: holders=%v ready=%v calls=%d", holders, ready, client.calls)
 	}
 }

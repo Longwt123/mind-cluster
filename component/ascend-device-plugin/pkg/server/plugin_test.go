@@ -1183,7 +1183,8 @@ func buildGetKltAndRealAllocateDevTestCaseTestCases() []getKltAndRealAllocateDev
 
 func TestGetKltAndRealAllocateDev(t *testing.T) {
 	testCases := buildGetKltAndRealAllocateDevTestCaseTestCases()
-	patch := gomonkey.ApplyGlobalVar(&common.ParamOption, common.Option{PresetVDevice: true}).
+	patch := gomonkey.ApplyGlobalVar(&common.ParamOption, common.Option{PresetVDevice: true,
+		RealCardType: api.Ascend910B}).
 		ApplyPrivateMethod(&PluginServer{}, "updateAllocMap", func(*PluginServer, []string, []string) {}).
 		ApplyMethod(&PluginServer{}, "GetRealAllocateDevicesFromMap",
 			func(*PluginServer, []string) ([]string, error) { return nil, fakeErr }).

@@ -64,7 +64,9 @@ func (c *ociClient) ParseSingleContainer(ctx context.Context, containerID string
 		return &types.ContainerNPUInfo{ID: containerID}, nil
 	}
 	if process.GetStatus() == tasktypes.Status_UNKNOWN {
-		return nil, fmt.Errorf("task status is unknown for container %s", containerID)
+		// UNKNOWN is transient; the spec still reports which cards the container holds, so keep
+		// counting them instead of failing the whole snapshot and suppressing every free device.
+		hwlog.RunLog.Warnf("task status is unknown for container %s, counting devices from its spec", containerID)
 	}
 
 	ctr, err := c.client.LoadContainer(ctx, containerID)

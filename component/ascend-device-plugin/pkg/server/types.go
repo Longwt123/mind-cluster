@@ -58,11 +58,14 @@ type PluginServer struct {
 	softShareJobs        sync.Map
 	reservationLock      sync.Mutex
 	reservations         map[int]deviceReservation
+	consumedLock         sync.Mutex
+	consumedPods         map[types.UID]time.Time
 }
 
 type deviceReservation struct {
-	podUID    types.UID
-	expiresAt time.Time
+	podUID     types.UID
+	requestKey string
+	expiresAt  time.Time
 }
 
 // PodDevice define device info in pod

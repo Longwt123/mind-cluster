@@ -19,11 +19,13 @@ package containerruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/containerd/containerd"
+	"github.com/containerd/containerd/errdefs"
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
@@ -68,6 +70,18 @@ func TestDockerClient_ParseAllContainers(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(len(info), convey.ShouldEqual, 1)
 
+		})
+		convey.Convey("04-container gone before inspect is skipped", func() {
+			patch := gomonkey.ApplyMethodReturn(mockClient.client, "ContainerList", []types.Container{
+				{
+					ID: "gone-container-id",
+				},
+			}, nil).ApplyMethodReturn(mockClient, "ParseSingleContainer", nil,
+				fmt.Errorf("failed to inspect container gone-container-id: %w", errdefs.ErrNotFound))
+			defer patch.Reset()
+			info, err := mockClient.ParseAllContainers(ctx)
+			convey.So(err, convey.ShouldBeNil)
+			convey.So(len(info), convey.ShouldEqual, 0)
 		})
 	})
 }

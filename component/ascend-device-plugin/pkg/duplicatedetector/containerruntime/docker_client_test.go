@@ -46,7 +46,7 @@ func TestDockerClient_ParseAllContainers(t *testing.T) {
 			_, err := mockClient.ParseAllContainers(ctx)
 			convey.So(err.Error(), convey.ShouldEqual, "failed to list containers: list containers failed")
 		})
-		convey.Convey("02-ParseSingleContainer failed will return empty container info", func() {
+		convey.Convey("02-ParseSingleContainer failed will return error", func() {
 			patch := gomonkey.ApplyMethodReturn(mockClient.client, "ContainerList", []types.Container{
 				{
 					ID: "test-container-id",
@@ -54,8 +54,8 @@ func TestDockerClient_ParseAllContainers(t *testing.T) {
 			}, nil).ApplyMethodReturn(mockClient, "ParseSingleContainer", nil, errors.New("parse single container failed"))
 			defer patch.Reset()
 			info, err := mockClient.ParseAllContainers(ctx)
-			convey.So(err, convey.ShouldBeNil)
-			convey.So(len(info), convey.ShouldEqual, 0)
+			convey.So(err, convey.ShouldNotBeNil)
+			convey.So(info, convey.ShouldBeNil)
 		})
 		convey.Convey("03-ParseSingleContainer success will return container info", func() {
 			patch := gomonkey.ApplyMethodReturn(mockClient.client, "ContainerList", []types.Container{

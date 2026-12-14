@@ -1,0 +1,171 @@
+package server
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+
+	"Ascend-device-plugin/pkg/common"
+)
+
+var guardActivePods []types.UID
+
+func setGuardActivePods(uids ...types.UID) {
+	guardActivePods = uids
+}
+
+func setupGuardTest(t *testing.T) *PluginServer {
+	t.Helper()
+	originalHolders := deviceHolders
+	originalActive := activePodUIDs
+	originalOption := common.ParamOption
+	t.Cleanup(func() {
+		deviceHolders = originalHolders
+		activePodUIDs = originalActive
+		common.ParamOption = originalOption
+	})
+	common.ParamOption.UseVolcanoType = true
+	common.ParamOption.PresetVDevice = true
+	common.ParamOption.ShareCount = 0
+	common.ParamOption.SoftShareDevConfigDir = ""
+	deviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
+	setGuardActivePods()
+	activePodUIDs = func(*PluginServer, bool) ([]types.UID, bool) { return guardActivePods, true }
+	return &PluginServer{deviceType: "Ascend910", reservations: make(map[int]deviceReservation)}
+}
+
+func TestGuardDeviceAllocationReservesFreeDevice(t *testing.T) {
+	ps := setupGuardTest(t)
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a"); err != nil {
+		t.Fatalf("free device rejected: %v", err)
+	}
+	setGuardActivePods("pod-a")
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-b"); err == nil ||
+		!strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("expect reservation conflict, got %v", err)
+	}
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a"); err != nil {
+		t.Fatalf("same pod retry rejected while device is free: %v", err)
+	}
+}
+
+func TestGuardDeviceAllocationRejectsOccupiedDevice(t *testing.T) {
+	ps := setupGuardTest(t)
+	deviceHolders = func([]int) (map[int][]string, bool) {
+		return map[int][]string{0: {"moby-a"}}, true
+	}
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a"); err == nil ||
+		!strings.Contains(err.Error(), "already mounted") {
+		t.Fatalf("expect occupied conflict, got %v", err)
+	}
+	if len(ps.reservations) != 0 {
+		t.Fatal("rejected allocation must not create a reservation")
+	}
+}
+
+func TestGuardDeviceAllocationRejectsUnknownOccupancy(t *testing.T) {
+	ps := setupGuardTest(t)
+	deviceHolders = func([]int) (map[int][]string, bool) { return nil, false }
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a"); err == nil ||
+		!strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("expect readiness error, got %v", err)
+	}
+}
+
+func TestGuardDeviceAllocationConcurrent(t *testing.T) {
+	ps := setupGuardTest(t)
+	setGuardActivePods("pod-a", "pod-b")
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	for _, uid := range []types.UID{"pod-a", "pod-b"} {
+		wg.Add(1)
+		go func(uid types.UID) {
+			defer wg.Done()
+			results <- ps.guardDeviceAllocation([]int{0}, uid)
+		}(uid)
+	}
+	wg.Wait()
+	close(results)
+	succeeded := 0
+	rejected := 0
+	for err := range results {
+		if err == nil {
+			succeeded++
+		} else {
+			rejected++
+		}
+	}
+	if succeeded != 1 || rejected != 1 {
+		t.Fatalf("expect one success and one rejection, got %d/%d", succeeded, rejected)
+	}
+}
+
+func TestGuardReservationLifecycle(t *testing.T) {
+	ps := setupGuardTest(t)
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a"); err != nil {
+		t.Fatalf("free device rejected: %v", err)
+	}
+	reservation := ps.reservations[0]
+	reservation.expiresAt = time.Now().Add(-time.Hour)
+	ps.reservations[0] = reservation
+
+	setGuardActivePods("pod-a")
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-b"); err == nil {
+		t.Fatal("reservation for an active pod must not expire")
+	}
+
+	reservation.expiresAt = time.Now().Add(time.Minute)
+	ps.reservations[0] = reservation
+	activePodUIDs = func(*PluginServer, bool) ([]types.UID, bool) { return nil, false }
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-b"); err == nil {
+		t.Fatal("unknown pod state must keep the reservation until TTL expires")
+	}
+
+	reservation = ps.reservations[0]
+	reservation.expiresAt = time.Now().Add(-time.Hour)
+	ps.reservations[0] = reservation
+	setGuardActivePods()
+	activePodUIDs = func(*PluginServer, bool) ([]types.UID, bool) { return guardActivePods, true }
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-b"); err != nil {
+		t.Fatalf("expired reservation for a deleted pod was not reclaimed: %v", err)
+	}
+}
+
+func TestGuardReservationReleasedWhenPodDeleted(t *testing.T) {
+	ps := setupGuardTest(t)
+	setGuardActivePods("pod-a")
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a"); err != nil {
+		t.Fatalf("free device rejected: %v", err)
+	}
+	if !ps.reservations[0].expiresAt.After(time.Now()) {
+		t.Fatal("reservation should still be within TTL")
+	}
+
+	setGuardActivePods()
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-b"); err != nil {
+		t.Fatalf("reservation of a deleted pod blocked device reuse: %v", err)
+	}
+	if current := ps.reservations[0]; current.podUID != "pod-b" {
+		t.Fatalf("device was not reserved by the new pod: %+v", current)
+	}
+}
+
+func TestGuardWholeNodeAllocationDoesNotReserve(t *testing.T) {
+	ps := setupGuardTest(t)
+	if err := ps.guardDeviceAllocation([]int{0, 1, 2, 3, 4, 5, 6, 7}, ""); err != nil {
+		t.Fatalf("whole-node allocation rejected: %v", err)
+	}
+	if len(ps.reservations) != 0 {
+		t.Fatalf("whole-node allocation must not leave reservations: %+v", ps.reservations)
+	}
+	setGuardActivePods("pod-a")
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-b"); err != nil {
+		t.Fatalf("device blocked after whole-node allocation ended: %v", err)
+	}
+	if ps.reservations[0].podUID != "pod-b" {
+		t.Fatalf("single-card pod did not reserve the device: %+v", ps.reservations)
+	}
+}

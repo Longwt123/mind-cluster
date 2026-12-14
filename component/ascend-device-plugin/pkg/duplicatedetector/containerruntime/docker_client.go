@@ -91,8 +91,7 @@ func (d *dockerClient) ParseAllContainers(ctx context.Context) (map[string]*dtyp
 	for _, ctr := range ctrs {
 		info, err := d.ParseSingleContainer(nsCtx, ctr.ID)
 		if err != nil {
-			hwlog.RunLog.Debugf("Failed to parse container %s: %v", ctr.ID, err)
-			continue
+			return nil, fmt.Errorf("failed to parse container %s: %w", ctr.ID, err)
 		}
 		info.PodName = ctr.Labels["io.kubernetes.pod.name"]
 		info.PodNS = ctr.Labels["io.kubernetes.pod.namespace"]

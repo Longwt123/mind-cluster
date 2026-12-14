@@ -148,7 +148,7 @@ func TestParseSingleContainer01(t *testing.T) {
 		}
 		mtc := &mockTasksClient{}
 		mockResponse := &tasks.GetResponse{
-			Process: &task.Process{},
+			Process: &task.Process{Status: task.Status_RUNNING},
 		}
 		containerID := "containerID"
 		convey.Convey("01-get task failed will return error", func() {
@@ -185,7 +185,7 @@ func TestParseSingleContainer02(t *testing.T) {
 		}
 		mtc := &mockTasksClient{}
 		mockResponse := &tasks.GetResponse{
-			Process: &task.Process{},
+			Process: &task.Process{Status: task.Status_RUNNING},
 		}
 		mc := &mockContainer{}
 		containerID := "containerID"
@@ -217,6 +217,31 @@ func TestParseSingleContainer02(t *testing.T) {
 			convey.So(info.ID, convey.ShouldEqual, "test-container-id")
 		})
 	})
+}
+
+func TestParseSingleContainerStopped(t *testing.T) {
+	mockClient := &ociClient{client: &containerd.Client{}}
+	mtc := &mockTasksClient{}
+	response := &tasks.GetResponse{Process: &task.Process{Status: task.Status_STOPPED}}
+	patch := gomonkey.ApplyMethodReturn(mockClient.client, "TaskService", mtc).
+		ApplyMethodReturn(mtc, "Get", response, nil)
+	defer patch.Reset()
+	info, err := mockClient.ParseSingleContainer(context.Background(), "stopped-container")
+	if err != nil || info == nil || len(info.Devices) != 0 {
+		t.Fatalf("stopped container must not hold devices: info=%v err=%v", info, err)
+	}
+}
+
+func TestParseSingleContainerUnknownStatus(t *testing.T) {
+	mockClient := &ociClient{client: &containerd.Client{}}
+	mtc := &mockTasksClient{}
+	response := &tasks.GetResponse{Process: &task.Process{Status: task.Status_UNKNOWN}}
+	patch := gomonkey.ApplyMethodReturn(mockClient.client, "TaskService", mtc).
+		ApplyMethodReturn(mtc, "Get", response, nil)
+	defer patch.Reset()
+	if _, err := mockClient.ParseSingleContainer(context.Background(), "unknown-container"); err == nil {
+		t.Fatal("unknown task status must not be treated as device free")
+	}
 }
 
 type mockTasksClient struct {

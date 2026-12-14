@@ -17,6 +17,7 @@
 package cache
 
 import (
+	"sort"
 	"sync"
 
 	"Ascend-device-plugin/pkg/duplicatedetector/types"
@@ -45,6 +46,7 @@ func (cc *ContainerCache) StoreAllAndFindDuplicates(infos map[string]*types.Cont
 	cc.mutex.Lock()
 	defer cc.mutex.Unlock()
 	cc.containers = infos
+	cc.deviceMap = make(map[int][]string, len(infos))
 	for _, info := range infos {
 		for _, deviceID := range info.Devices {
 			cc.deviceMap[deviceID] = append(cc.deviceMap[deviceID], info.ID)
@@ -86,6 +88,39 @@ func (cc *ContainerCache) StoreSingleAndFindDuplicates(info *types.ContainerNPUI
 		cc.deviceMap[deviceID] = append(cc.deviceMap[deviceID], info.ID)
 	}
 	return duplicates
+}
+
+// UnmanagedDeviceIDs returns devices held by containers that are not backed by a live pod.
+func (cc *ContainerCache) UnmanagedDeviceIDs(podActive func(podNS, podName string) bool) []int {
+	cc.mutex.RLock()
+	defer cc.mutex.RUnlock()
+	deviceSet := make(map[int]struct{})
+	for deviceID, containers := range cc.deviceMap {
+		for _, containerID := range containers {
+			info, ok := cc.containers[containerID]
+			if !ok {
+				continue
+			}
+			if info.PodName == "" || info.PodNS == "" || (podActive != nil && !podActive(info.PodNS, info.PodName)) {
+				deviceSet[deviceID] = struct{}{}
+				break
+			}
+		}
+	}
+	devices := make([]int, 0, len(deviceSet))
+	for deviceID := range deviceSet {
+		devices = append(devices, deviceID)
+	}
+	sort.Ints(devices)
+	return devices
+}
+
+// DeviceContainers returns a copy of container IDs currently mounting the device.
+func (cc *ContainerCache) DeviceContainers(deviceID int) []string {
+	cc.mutex.RLock()
+	defer cc.mutex.RUnlock()
+	containers := cc.deviceMap[deviceID]
+	return append([]string(nil), containers...)
 }
 
 // RemoveContainer removes a container from the cache

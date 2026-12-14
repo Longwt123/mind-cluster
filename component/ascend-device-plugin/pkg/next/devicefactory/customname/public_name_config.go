@@ -29,7 +29,7 @@ import (
 
 const nameConfigFilePath = "/usr/local/deviceNameCustomization.json"
 
-var deviceTypePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9./]{8,30}[a-zA-Z0-9]$`)
+var deviceTypePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9./-]{8,40}[a-zA-Z0-9]$`)
 var deviceNamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9-]{1,15}$`)
 var podConfigurationPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9./-]{8,61}[a-zA-Z0-9]$`)
 
@@ -74,6 +74,12 @@ func InitPublicNameConfig() {
 		devNameMap[devName.ResourceType] = devName
 	}
 	hwlog.RunLog.Infof("the custom name takes effect: %v", devNameMap)
+	common.SetPublicTypeResolver(resolvePublicDeviceType)
+}
+
+func resolvePublicDeviceType(deviceType string) string {
+	annotationName := api.ResourceNamePrefix + deviceType
+	return strings.TrimPrefix(ReplaceDevicePublicType(deviceType, annotationName), api.ResourceNamePrefix)
 }
 
 // setDefaultName set default name for old device type

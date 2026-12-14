@@ -51,6 +51,11 @@ func (pr *PodResource) start() error {
 }
 
 func (pr *PodResource) getContainerResource(containerResource *v1alpha1.ContainerResources) (string, []string, error) {
+	return pr.getContainerResourceForResources(containerResource, nil)
+}
+
+func (pr *PodResource) getContainerResourceForResources(containerResource *v1alpha1.ContainerResources,
+	validResources map[string]struct{}) (string, []string, error) {
 	if containerResource == nil {
 		return "", nil, fmt.Errorf("invalid container resource")
 	}
@@ -60,12 +65,16 @@ func (pr *PodResource) getContainerResource(containerResource *v1alpha1.Containe
 	}
 	var deviceIds = make([]string, 0)
 	resourceName := ""
+	knownResources := validResources
+	if knownResources == nil {
+		knownResources = common.GetAllDeviceInfoTypeList()
+	}
 	for _, containerDevice := range containerResource.Devices {
 		if containerDevice == nil {
 			hwlog.RunLog.Warn("invalid container device")
 			continue
 		}
-		if _, exist := common.GetAllDeviceInfoTypeList()[containerDevice.ResourceName]; !exist {
+		if _, exist := knownResources[containerDevice.ResourceName]; !exist {
 			continue
 		}
 		if len(containerDevice.DeviceIds) > common.MaxDevicesNum*common.MaxAICoreNum || len(containerDevice.
@@ -86,6 +95,11 @@ func (pr *PodResource) getContainerResource(containerResource *v1alpha1.Containe
 }
 
 func (pr *PodResource) getDeviceFromPod(podResources *v1alpha1.PodResources) (string, []string, error) {
+	return pr.getDeviceFromPodForResources(podResources, nil)
+}
+
+func (pr *PodResource) getDeviceFromPodForResources(podResources *v1alpha1.PodResources,
+	validResources map[string]struct{}) (string, []string, error) {
 	if podResources == nil {
 		return "", nil, fmt.Errorf("invalid podReousrces")
 	}
@@ -96,7 +110,7 @@ func (pr *PodResource) getDeviceFromPod(podResources *v1alpha1.PodResources) (st
 	var resourceName = ""
 	total := 0
 	for _, containerResource := range podResources.Containers {
-		containerResourceName, containerDevices, err := pr.getContainerResource(containerResource)
+		containerResourceName, containerDevices, err := pr.getContainerResourceForResources(containerResource, validResources)
 		if err != nil {
 			return "", nil, err
 		}
@@ -118,6 +132,15 @@ func (pr *PodResource) getDeviceFromPod(podResources *v1alpha1.PodResources) (st
 	return resourceName, podDevice, nil
 }
 
+// GetPodResourceStrict returns a complete snapshot for the supplied resource names.
+func (pr *PodResource) GetPodResourceStrict(validResources map[string]struct{}) (map[string]PodDevice, error) {
+	if err := pr.start(); err != nil {
+		return nil, err
+	}
+	defer pr.stop()
+	return pr.assemblePodResourceForResources(validResources)
+}
+
 // GetPodResource call pod resource List interface, get pod resource info
 func (pr *PodResource) GetPodResource() (map[string]PodDevice, error) {
 	if err := pr.start(); err != nil {
@@ -128,6 +151,21 @@ func (pr *PodResource) GetPodResource() (map[string]PodDevice, error) {
 }
 
 func (pr *PodResource) assemblePodResource() (map[string]PodDevice, error) {
+	return pr.assemblePodResourceForResources(nil)
+}
+
+func (pr *PodResource) countContainersForResources(pod *v1alpha1.PodResources, validResources map[string]struct{}) int {
+	count := 0
+	for _, container := range pod.Containers {
+		resourceName, _, err := pr.getContainerResourceForResources(container, validResources)
+		if err == nil && resourceName != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func (pr *PodResource) assemblePodResourceForResources(validResources map[string]struct{}) (map[string]PodDevice, error) {
 	if pr == nil {
 		return nil, fmt.Errorf("invalid interface receiver")
 	}
@@ -147,28 +185,48 @@ func (pr *PodResource) assemblePodResource() (map[string]PodDevice, error) {
 		return nil, fmt.Errorf("the number of pods %d exceeds the upper limit", len(resp.PodResources))
 	}
 	device := make(map[string]PodDevice, 1)
+	strict := validResources != nil
 	for _, pod := range resp.PodResources {
 		if pod == nil {
+			if strict {
+				return nil, fmt.Errorf("invalid pod in pod resources")
+			}
 			hwlog.RunLog.Warn("invalid pod")
 			continue
 		}
 		if err := common.CheckPodNameAndSpace(pod.Name, common.PodNameMaxLength); err != nil {
+			if strict {
+				return nil, fmt.Errorf("invalid pod name in pod resources: %w", err)
+			}
 			hwlog.RunLog.Warnf("pod name syntax illegal, err: %v", err)
 			continue
 		}
 		if err := common.CheckPodNameAndSpace(pod.Namespace, common.PodNameSpaceMaxLength); err != nil {
+			if strict {
+				return nil, fmt.Errorf("invalid pod namespace in pod resources: %w", err)
+			}
 			hwlog.RunLog.Warnf("pod namespace syntax illegal, err: %v", err)
 			continue
 		}
-		resourceName, podDevice, err := pr.getDeviceFromPod(pod)
-		if err != nil || resourceName == "" || len(podDevice) == 0 {
+		resourceName, podDevice, err := pr.getDeviceFromPodForResources(pod, validResources)
+		if err != nil {
+			if strict {
+				return nil, fmt.Errorf("get devices for pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			}
 			hwlog.RunLog.Debugf("get device from pod maybe err: %v", err)
 			continue
 		}
-		device[pod.Namespace+common.UnderLine+pod.Name] = PodDevice{
+		if resourceName == "" || len(podDevice) == 0 {
+			continue
+		}
+		entry := PodDevice{
 			ResourceName: resourceName,
 			DeviceIds:    podDevice,
 		}
+		if strict {
+			entry.ContainerCount = pr.countContainersForResources(pod, validResources)
+		}
+		device[pod.Namespace+common.UnderLine+pod.Name] = entry
 	}
 	return device, nil
 }

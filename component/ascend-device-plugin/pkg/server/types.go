@@ -18,8 +18,10 @@ package server
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/kubelet/pkg/apis/podresources/v1alpha1"
 
 	"Ascend-device-plugin/pkg/common"
@@ -54,12 +56,20 @@ type PluginServer struct {
 	restartTimes         atomic.Uint64
 	podLock              sync.Mutex
 	softShareJobs        sync.Map
+	reservationLock      sync.Mutex
+	reservations         map[int]deviceReservation
+}
+
+type deviceReservation struct {
+	podUID    types.UID
+	expiresAt time.Time
 }
 
 // PodDevice define device info in pod
 type PodDevice struct {
-	ResourceName string
-	DeviceIds    []string
+	ResourceName   string
+	DeviceIds      []string
+	ContainerCount int
 }
 
 // PodResource implements the get pod resource info

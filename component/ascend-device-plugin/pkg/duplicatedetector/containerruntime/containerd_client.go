@@ -22,9 +22,12 @@ import (
 
 	"github.com/containerd/containerd"
 	apievents "github.com/containerd/containerd/api/events"
+	"github.com/containerd/containerd/errdefs"
 	"github.com/containerd/containerd/events"
 	"github.com/containerd/containerd/namespaces"
 	"github.com/containerd/typeurl/v2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"Ascend-device-plugin/pkg/duplicatedetector/types"
 	"ascend-common/common-utils/hwlog"
@@ -56,6 +59,10 @@ func NewContainerdClient(criEndpoint string, ociEndpoint string) (Client, error)
 	}, nil
 }
 
+func isContainerNotFound(err error) bool {
+	return errdefs.IsNotFound(err) || status.Code(err) == codes.NotFound
+}
+
 // ParseAllContainers returns all containers in the system
 func (c *containerdClient) ParseAllContainers(ctx context.Context) (map[string]*types.ContainerNPUInfo, error) {
 	nss, err := c.client.NamespaceService().List(ctx)
@@ -67,14 +74,15 @@ func (c *containerdClient) ParseAllContainers(ctx context.Context) (map[string]*
 		nsCtx := namespaces.WithNamespace(ctx, ns)
 		containers, err := c.client.Containers(nsCtx)
 		if err != nil {
-			hwlog.RunLog.Warnf("failed to list containers in namespace %s: %v", ns, err)
-			continue
+			return nil, fmt.Errorf("failed to list containers in namespace %s: %w", ns, err)
 		}
 		for _, ctr := range containers {
 			info, err := c.ociClient.ParseSingleContainer(nsCtx, ctr.ID())
-			if err != nil {
-				hwlog.RunLog.Warnf("failed to parse container %s: %v", ctr.ID(), err)
+			if isContainerNotFound(err) {
 				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse container %s: %w", ctr.ID(), err)
 			}
 			info.Namespace = ns
 			containerInfos[ctr.ID()] = info

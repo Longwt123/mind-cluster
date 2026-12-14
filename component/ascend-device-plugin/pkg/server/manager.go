@@ -569,6 +569,10 @@ func (hdm *HwDevManager) ListenDevice(ctx context.Context) {
 		go hdm.SwitchDevManager.GetSwitchFaultCodeByInterval(ctx, time.Second*common.GetSwitchFaultCodeInterval)
 	}
 	hdm.loadFaultCodeAndDeviceInfoCm(ctx)
+	if err := hdm.waitForAllocationMapRecovery(ctx); err != nil {
+		hwlog.RunLog.Infof("stop listening before device plugin registration: %v", err)
+		return
+	}
 	go hdm.Serve(ctx)
 	if common.ParamOption.CheckCachedPods {
 		go hdm.manager.GetKubeClient().PodInformerInspector(ctx)
@@ -715,6 +719,7 @@ func deepCopyGroupDevice(groupDevice map[string][]*common.NpuDevice) map[string]
 				CardID:                 npuDevice.CardID,
 				Status:                 npuDevice.Status,
 				PodUsed:                npuDevice.PodUsed,
+				ExternalOccupied:       npuDevice.ExternalOccupied,
 				UsedAicoreQuota:        npuDevice.UsedAicoreQuota,
 				UsedHbmQuota:           npuDevice.UsedHbmQuota,
 			}
@@ -727,11 +732,70 @@ func deepCopyGroupDevice(groupDevice map[string][]*common.NpuDevice) map[string]
 
 func (hdm *HwDevManager) updateDeviceUsedInfo(groupDevice map[string][]*common.NpuDevice) {
 	podUsedChips := hdm.manager.GetKubeClient().GetPodsUsedNPUByKlt()
-	hwlog.RunLog.Debugf("update deviceUsedInfo podUsedChips: %v", podUsedChips)
-	for _, devices := range groupDevice {
-		for _, deviceInfo := range devices {
-			deviceInfo.PodUsed = podUsedChips.Has(deviceInfo.DeviceName)
+	checkRuntime := common.ParamOption.UseVolcanoType && common.ParamOption.PresetVDevice &&
+		!common.IsSupportSoftShareDevice()
+	runtimeOccupied := make(map[int][]string)
+	unmanaged := sets.Int{}
+	runtimeReady := true
+	if checkRuntime {
+		ids := make([]int, 0)
+		for deviceType, devices := range groupDevice {
+			if common.IsVirtualDev(deviceType) {
+				continue
+			}
+			for _, deviceInfo := range devices {
+				id, _, err := common.GetDeviceID(deviceInfo.DeviceName, "")
+				if err != nil {
+					runtimeReady = false
+					continue
+				}
+				ids = append(ids, id)
+			}
 		}
+		if runtimeReady {
+			runtimeOccupied, runtimeReady = deviceHolders(ids)
+		}
+		if runtimeReady {
+			ids, ok := unmanagedDevices(activePodLookup(hdm.manager.GetKubeClient()))
+			if !ok {
+				runtimeReady = false
+			} else {
+				unmanaged = sets.NewInt(ids...)
+			}
+		}
+		if !runtimeReady {
+			hwlog.RunLog.Error("runtime occupancy is unavailable, suppressing Volcano free devices")
+		}
+	}
+	hwlog.RunLog.Debugf("update deviceUsedInfo podUsedChips: %v, runtimeOccupied: %v", podUsedChips, runtimeOccupied)
+	for deviceType, devices := range groupDevice {
+		normalizedPodUsed := sets.NewString(replaceInnerDeviceNames(deviceType, podUsedChips.List())...)
+		for _, deviceInfo := range devices {
+			deviceInfo.PodUsed = normalizedPodUsed.Has(deviceInfo.DeviceName)
+			deviceInfo.ExternalOccupied = false
+			if !checkRuntime || common.IsVirtualDev(deviceType) {
+				continue
+			}
+			id, _, err := common.GetDeviceID(deviceInfo.DeviceName, "")
+			if runtimeReady && unmanaged.Has(id) {
+				deviceInfo.ExternalOccupied = true
+			}
+			if !runtimeReady || err != nil || len(runtimeOccupied[id]) > 0 {
+				deviceInfo.PodUsed = true
+			}
+		}
+	}
+}
+
+func activePodLookup(client *kubeclient.ClientK8s) func(podNS, podName string) bool {
+	pods := client.GetActivePodListCache()
+	active := make(map[string]struct{}, len(pods))
+	for _, pod := range pods {
+		active[pod.Namespace+"/"+pod.Name] = struct{}{}
+	}
+	return func(podNS, podName string) bool {
+		_, ok := active[podNS+"/"+podName]
+		return ok
 	}
 }
 

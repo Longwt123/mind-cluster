@@ -23,11 +23,14 @@ import (
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/containerd/containerd"
 	apievents "github.com/containerd/containerd/api/events"
+	"github.com/containerd/containerd/errdefs"
 	"github.com/containerd/containerd/events"
 	"github.com/containerd/containerd/namespaces"
 	"github.com/containerd/containerd/oci"
 	"github.com/containerd/typeurl/v2"
 	"github.com/smartystreets/goconvey/convey"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"Ascend-device-plugin/pkg/duplicatedetector/types"
 )
@@ -55,14 +58,14 @@ func TestContainerdClient_ParseAllContainers01(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(len(info), convey.ShouldEqual, 0)
 		})
-		convey.Convey("03-parse single container failed will continue", func() {
+		convey.Convey("03-list containers failed will return error", func() {
 			patch := gomonkey.ApplyMethodReturn(mockClient.client, "NamespaceService",
 				mns).ApplyMethodReturn(mns, "List", []string{"moby"}, nil).
 				ApplyMethodReturn(mockClient.client, "Containers", nil, errors.New("list containers failed"))
 			defer patch.Reset()
 			info, err := mockClient.ParseAllContainers(ctx)
-			convey.So(err, convey.ShouldBeNil)
-			convey.So(len(info), convey.ShouldEqual, 0)
+			convey.So(err, convey.ShouldNotBeNil)
+			convey.So(info, convey.ShouldBeNil)
 		})
 	})
 }
@@ -83,11 +86,21 @@ func TestContainerdClient_ParseAllContainers02(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(len(info), convey.ShouldEqual, 0)
 		})
-		convey.Convey("05-parse failed will return empty container info", func() {
+		convey.Convey("05-parse failed will return error", func() {
 			patch := gomonkey.ApplyMethodReturn(mockClient.client, "NamespaceService", mns).
 				ApplyMethodReturn(mns, "List", []string{"moby"}, nil).
 				ApplyMethodReturn(mockClient.client, "Containers", []containerd.Container{&mockContainer{}}, nil).
 				ApplyMethodReturn(mockClient.ociClient, "ParseSingleContainer", nil, errors.New("parse failed"))
+			defer patch.Reset()
+			info, err := mockClient.ParseAllContainers(ctx)
+			convey.So(err, convey.ShouldNotBeNil)
+			convey.So(info, convey.ShouldBeNil)
+		})
+		convey.Convey("05b-deleted task will be skipped", func() {
+			patch := gomonkey.ApplyMethodReturn(mockClient.client, "NamespaceService", mns).
+				ApplyMethodReturn(mns, "List", []string{"moby"}, nil).
+				ApplyMethodReturn(mockClient.client, "Containers", []containerd.Container{&mockContainer{}}, nil).
+				ApplyMethodReturn(mockClient.ociClient, "ParseSingleContainer", nil, errdefs.ErrNotFound)
 			defer patch.Reset()
 			info, err := mockClient.ParseAllContainers(ctx)
 			convey.So(err, convey.ShouldBeNil)
@@ -104,6 +117,15 @@ func TestContainerdClient_ParseAllContainers02(t *testing.T) {
 			convey.So(len(info), convey.ShouldEqual, 1)
 		})
 	})
+}
+
+func TestIsContainerNotFound(t *testing.T) {
+	if !isContainerNotFound(errdefs.ErrNotFound) || !isContainerNotFound(status.Error(codes.NotFound, "task not found")) {
+		t.Fatal("containerd and gRPC not-found errors must be recognized")
+	}
+	if isContainerNotFound(errors.New("read failed")) || isContainerNotFound(nil) {
+		t.Fatal("other errors must not be treated as not found")
+	}
 }
 
 type mockContainer struct {

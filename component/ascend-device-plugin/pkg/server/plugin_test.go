@@ -107,6 +107,7 @@ func init() {
 		OnlyToStdout: true,
 	}
 	hwlog.InitRunLogger(&hwLogConfig, context.Background())
+	deviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
 	common.ParamOption.PresetVDevice = true
 }
 
@@ -312,8 +313,14 @@ func TestGenerateAllDeviceMap(t *testing.T) {
 		tests := buildGenerateAllDeviceMapTestCases()
 		for _, tt := range tests {
 			convey.Convey(tt.name, func() {
-				patchSoftShare := gomonkey.ApplyFuncReturn(common.IsSupportSoftShareDevice, tt.supportSoftShare)
-				defer patchSoftShare.Reset()
+				originalOption := common.ParamOption
+				common.ParamOption.ShareCount = 0
+				common.ParamOption.SoftShareDevConfigDir = ""
+				if tt.supportSoftShare {
+					common.ParamOption.ShareCount = api.SoftShareDeviceCount
+					common.ParamOption.SoftShareDevConfigDir = "/tmp"
+				}
+				defer func() { common.ParamOption = originalOption }()
 
 				ps.cachedLock.Lock()
 				ps.cachedDevices = tt.cachedDevices
@@ -395,12 +402,12 @@ func TestAllocateRequestPhysicalDevice(t *testing.T) {
 			ps.deepCopyDevice(devices)
 			deviceID := "1"
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-" + deviceID}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-" + deviceID}}}
 			resp, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(resp, convey.ShouldNotBeNil)
 			convey.So(len(resp.ContainerResponses), convey.ShouldEqual, 1)
-			convey.So(resp.ContainerResponses[0].Envs["ASCEND_VISIBLE_DEVICES"], convey.ShouldEqual, "")
+			convey.So(resp.ContainerResponses[0].Envs["ASCEND_VISIBLE_DEVICES"], convey.ShouldEqual, "1")
 			convey.So(resp.ContainerResponses[0].Envs["ASCEND_RUNTIME_OPTIONS"], convey.ShouldBeEmpty)
 		})
 	})
@@ -417,14 +424,14 @@ func TestAllocateRequestVirtualDevice(t *testing.T) {
 		convey.Convey("request more than 1 virtual device", func() {
 			ps.cachedDevices = []common.NpuDevice{{DevType: common.Ascend910vir2, DeviceName: "Ascend910-2c-100-0"}}
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-0", "Ascend910-2c-100-1"}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-0", "Ascend910-2c-100-1"}}}
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
 		convey.Convey("request virtual device not exist", func() {
 			ps.cachedDevices = []common.NpuDevice{{DevType: common.Ascend910vir2, DeviceName: "Ascend910-2c-100-0"}}
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-1"}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-1"}}}
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
@@ -436,13 +443,12 @@ func TestAllocateRequestVirtualDevice(t *testing.T) {
 			ps.cachedDevices = []common.NpuDevice{{DevType: common.Ascend910vir2,
 				DeviceName: api.Ascend910 + "-2c-" + deviceID + "-0"}}
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-2c-" + deviceID + "-0"}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-2c-" + deviceID + "-0"}}}
 			resp, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(resp, convey.ShouldNotBeNil)
 			convey.So(len(resp.ContainerResponses), convey.ShouldEqual, 1)
-			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "")
-			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "")
+			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "100")
 		})
 	})
 }
@@ -546,7 +552,7 @@ func TestAllocateWithVolcano3(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(resp, convey.ShouldNotBeNil)
 			convey.So(len(resp.ContainerResponses), convey.ShouldEqual, 1)
-			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "")
+			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "1")
 			_, err = ps.GetRealAllocateDevicesFromMap([]string{api.Ascend910 + "-2"})
 			convey.So(err, convey.ShouldNotBeNil)
 			realAllocate, err := ps.GetRealAllocateDevicesFromMap([]string{api.Ascend910 + "-0"})
@@ -725,7 +731,7 @@ func TestDoWithVolcanoSchedule(t *testing.T) {
 	defer mockActivePodList.Reset()
 	convey.Convey("test DoWithVolcanoSchedule", t, func() {
 		convey.Convey("DoWithVolcanoSchedule success", func() {
-			_, _, err := ps.useVolcano(devicesIDs)
+			_, _, _, err := ps.useVolcano(devicesIDs)
 			convey.So(err, convey.ShouldBeNil)
 		})
 	})

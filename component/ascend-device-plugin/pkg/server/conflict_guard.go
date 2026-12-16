@@ -11,7 +11,6 @@ import (
 
 	"Ascend-device-plugin/pkg/common"
 	"Ascend-device-plugin/pkg/duplicatedetector"
-	"ascend-common/common-utils/hwlog"
 )
 
 const (
@@ -20,6 +19,7 @@ const (
 )
 
 var deviceHolders = duplicatedetector.DeviceHolders
+var freshDeviceHolders = duplicatedetector.DeviceHoldersFresh
 var unmanagedDevices = duplicatedetector.UnmanagedDevices
 
 var activePodUIDs = func(ps *PluginServer, live bool) ([]types.UID, bool) {
@@ -77,7 +77,7 @@ func (ps *PluginServer) guardDeviceAllocation(deviceIDs []int, podUID types.UID,
 		return nil
 	}
 	// Check the runtime snapshot before taking the lock so a slow scan does not serialise Allocate calls.
-	holdersByDevice, ready := deviceHolders(deviceIDs)
+	holdersByDevice, ready := freshDeviceHolders(deviceIDs)
 	if !ready {
 		return fmt.Errorf("cannot verify device occupancy: container runtime snapshot is unavailable")
 	}
@@ -173,15 +173,4 @@ func (ps *PluginServer) dropConsumedPods(pods []v1.Pod) []v1.Pod {
 		kept = append(kept, pods[i])
 	}
 	return kept
-}
-
-func (ps *PluginServer) rollbackVolcanoAllocation(pod *v1.Pod) {
-	if pod == nil || ps.manager == nil || ps.manager.GetKubeClient() == nil {
-		return
-	}
-	ps.unmarkPodConsumed(pod.UID)
-	annotation := map[string]string{common.PodPredicateTime: pod.Annotations[common.PodPredicateTime]}
-	if err := ps.manager.GetKubeClient().TryUpdatePodCacheAnnotation(pod, annotation); err != nil {
-		hwlog.RunLog.Errorf("failed to restore predicate time for pod %s/%s: %v", pod.Namespace, pod.Name, err)
-	}
 }

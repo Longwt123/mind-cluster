@@ -62,6 +62,15 @@ func CheckDuplicateDevices(ctx context.Context, config *types.DetectorConfig) {
 
 // DeviceHolders refreshes the runtime snapshot and returns holders for the requested devices.
 func DeviceHolders(deviceIDs []int) (map[int][]string, bool) {
+	return deviceHoldersWithRefresh(deviceIDs, false)
+}
+
+// DeviceHoldersFresh rescans the runtime before returning holders so allocation never trusts a stale cache.
+func DeviceHoldersFresh(deviceIDs []int) (map[int][]string, bool) {
+	return deviceHoldersWithRefresh(deviceIDs, true)
+}
+
+func deviceHoldersWithRefresh(deviceIDs []int, fresh bool) (map[int][]string, bool) {
 	managerLock.RLock()
 	current := manager
 	managerLock.RUnlock()
@@ -70,7 +79,13 @@ func DeviceHolders(deviceIDs []int) (map[int][]string, bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := current.refreshThrottled(ctx); err != nil {
+	var err error
+	if fresh {
+		err = current.refreshContainers(ctx)
+	} else {
+		err = current.refreshThrottled(ctx)
+	}
+	if err != nil {
 		hwlog.RunLog.Errorf("failed to refresh device occupancy: %v", err)
 		return nil, false
 	}

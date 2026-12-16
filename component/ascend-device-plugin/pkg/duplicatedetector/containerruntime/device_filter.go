@@ -35,18 +35,22 @@ const (
 )
 
 var (
-	npuMajorFetchCtrl sync.Once
-	npuMajorID        sets.String
+	npuMajorLock sync.Mutex
+	npuMajorID   sets.String
 )
 
 func npuMajor() sets.String {
-	npuMajorFetchCtrl.Do(func() {
-		var err error
-		npuMajorID, err = getNPUMajorID()
-		if err != nil {
-			return
-		}
-	})
+	npuMajorLock.Lock()
+	defer npuMajorLock.Unlock()
+	if len(npuMajorID) > 0 {
+		return npuMajorID
+	}
+	ids, err := getNPUMajorID()
+	if err != nil {
+		hwlog.RunLog.Warnf("failed to read NPU major ids, will retry later: %v", err)
+		return nil
+	}
+	npuMajorID = ids
 	return npuMajorID
 }
 
@@ -109,7 +113,7 @@ func filterNPUDevices(spec *oci.Spec) []int {
 			continue
 		}
 		if *dev.Minor > math.MaxInt32 {
-			return nil
+			continue
 		}
 		major := strconv.FormatInt(*dev.Major, formatIntBase)
 		if dev.Type == "c" && majorIDs.Has(major) {

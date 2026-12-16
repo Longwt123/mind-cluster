@@ -22,10 +22,12 @@ func setGuardActivePods(uids ...types.UID) {
 func setupGuardTest(t *testing.T) *PluginServer {
 	t.Helper()
 	originalHolders := deviceHolders
+	originalFresh := freshDeviceHolders
 	originalActive := activePodUIDs
 	originalOption := common.ParamOption
 	t.Cleanup(func() {
 		deviceHolders = originalHolders
+		freshDeviceHolders = originalFresh
 		activePodUIDs = originalActive
 		common.ParamOption = originalOption
 	})
@@ -34,6 +36,7 @@ func setupGuardTest(t *testing.T) *PluginServer {
 	common.ParamOption.ShareCount = 0
 	common.ParamOption.SoftShareDevConfigDir = ""
 	deviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
+	freshDeviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
 	setGuardActivePods()
 	activePodUIDs = func(*PluginServer, bool) ([]types.UID, bool) { return guardActivePods, true }
 	return &PluginServer{deviceType: "Ascend910", reservations: make(map[int]deviceReservation)}
@@ -56,7 +59,7 @@ func TestGuardDeviceAllocationReservesFreeDevice(t *testing.T) {
 
 func TestGuardDeviceAllocationRejectsOccupiedDevice(t *testing.T) {
 	ps := setupGuardTest(t)
-	deviceHolders = func([]int) (map[int][]string, bool) {
+	freshDeviceHolders = func([]int) (map[int][]string, bool) {
 		return map[int][]string{0: {"moby-a"}}, true
 	}
 	if err := ps.guardDeviceAllocation([]int{0}, "pod-a", ""); err == nil ||
@@ -70,7 +73,7 @@ func TestGuardDeviceAllocationRejectsOccupiedDevice(t *testing.T) {
 
 func TestGuardDeviceAllocationRejectsUnknownOccupancy(t *testing.T) {
 	ps := setupGuardTest(t)
-	deviceHolders = func([]int) (map[int][]string, bool) { return nil, false }
+	freshDeviceHolders = func([]int) (map[int][]string, bool) { return nil, false }
 	if err := ps.guardDeviceAllocation([]int{0}, "pod-a", ""); err == nil ||
 		!strings.Contains(err.Error(), "unavailable") {
 		t.Fatalf("expect readiness error, got %v", err)

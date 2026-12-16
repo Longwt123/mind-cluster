@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +23,22 @@ import (
 )
 
 func selectPod(name, podDevice, predicateTime string) v1.Pod {
+	return selectPodWithDevices(name, podDevice, predicateTime, 1, 1)
+}
+
+func selectPodWithDevices(name, podDevice, predicateTime string, deviceCount, containerCount int) v1.Pod {
+	containers := make([]v1.Container, 0, containerCount)
+	perContainer := deviceCount / containerCount
+	if perContainer < 1 {
+		perContainer = 1
+	}
+	for i := 0; i < containerCount; i++ {
+		containers = append(containers, v1.Container{Resources: v1.ResourceRequirements{
+			Limits: v1.ResourceList{
+				v1.ResourceName(api.HuaweiAscend910): resource.MustParse(strconv.Itoa(perContainer)),
+			},
+		}})
+	}
 	return v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: "argo", UID: types.UID("uid-" + name),
@@ -28,23 +47,28 @@ func selectPod(name, podDevice, predicateTime string) v1.Pod {
 				api.HuaweiAscend910:     podDevice,
 			},
 		},
-		Spec: v1.PodSpec{Containers: []v1.Container{{Resources: v1.ResourceRequirements{
-			Limits: v1.ResourceList{v1.ResourceName(api.HuaweiAscend910): resource.MustParse("1")},
-		}}}},
+		Spec: v1.PodSpec{Containers: containers},
 	}
+}
+
+func setStrictPodResources(t *testing.T, resources map[string]PodDevice, err error) {
+	t.Helper()
+	original := getStrictPodResources
+	getStrictPodResources = func(map[string]struct{}) (map[string]PodDevice, error) {
+		return resources, err
+	}
+	t.Cleanup(func() { getStrictPodResources = original })
 }
 
 func selectServer(t *testing.T, pods []v1.Pod) *PluginServer {
 	t.Helper()
-	patchCache := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodListCache",
-		func(_ *kubeclient.ClientK8s) []v1.Pod { return pods })
-	t.Cleanup(patchCache.Reset)
-	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodList",
+	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetKubeletActivePodList",
 		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) { return pods, nil })
 	t.Cleanup(patchLive.Reset)
 	patchUpdate := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodCacheAnnotation",
 		func(_ *kubeclient.ClientK8s, _ *v1.Pod, _ map[string]string) error { return nil })
 	t.Cleanup(patchUpdate.Reset)
+	setStrictPodResources(t, map[string]PodDevice{}, nil)
 
 	manager := device.NewHwAscend910Manager()
 	manager.SetKubeClient(&kubeclient.ClientK8s{})
@@ -57,46 +81,43 @@ func prepareSelection(t *testing.T) {
 	t.Helper()
 	option := common.ParamOption
 	holders := deviceHolders
+	fresh := freshDeviceHolders
+	retries := volcanoSelectRetries
+	interval := volcanoSelectRetryInterval
 	t.Cleanup(func() {
 		common.ParamOption = option
 		deviceHolders = holders
+		freshDeviceHolders = fresh
+		volcanoSelectRetries = retries
+		volcanoSelectRetryInterval = interval
 	})
 	common.ParamOption.PresetVDevice = true
 	common.ParamOption.UseVolcanoType = true
 	common.ParamOption.UseAscendDocker = false
+	common.ParamOption.RealCardType = api.Ascend910A
+	common.ParamOption.ShareCount = 0
+	common.ParamOption.SoftShareDevConfigDir = ""
 	deviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
+	freshDeviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
+	volcanoSelectRetries = 2
+	volcanoSelectRetryInterval = 0
 }
 
-func TestSelectPodByRequestedDevices(t *testing.T) {
-	pod := selectPod("batch-2", api.Ascend910+"-1", "2")
-	if !podDevicesMatchRequest(api.Ascend910, []string{api.Ascend910 + "-1"}, &pod) {
-		t.Fatal("identical device sets must match")
-	}
-	if podDevicesMatchRequest(api.Ascend910, []string{api.Ascend910 + "-2"}, &pod) {
-		t.Fatal("different device sets must not match")
-	}
-	reordered := selectPod("batch-3", api.Ascend910+"-1,"+api.Ascend910+"-2", "3")
-	if !podDevicesMatchRequest(api.Ascend910, []string{api.Ascend910 + "-2", api.Ascend910 + "-1"}, &reordered) {
-		t.Fatal("device order must not matter")
-	}
-}
-
-func TestDoWithVolcanoSchedulePrefersExactDeviceMatch(t *testing.T) {
+func TestDoWithVolcanoScheduleBindsOnlyUniqueKubeletPod(t *testing.T) {
 	prepareSelection(t)
-	// 同一批三个 1 卡 pod 落到同一节点：只能按设备身份选，不能按卡数取"最老"
 	pods := []v1.Pod{
-		selectPod("batch-0", api.Ascend910+"-0", "100"),
-		selectPod("batch-1", api.Ascend910+"-1", "100"),
+		selectPod("batch-0", api.Ascend910+"-0", "18446744073709551615"),
+		selectPod("batch-1", api.Ascend910+"-1", "18446744073709551615"),
 		selectPod("batch-2", api.Ascend910+"-2", "100"),
 	}
 	ps := selectServer(t, pods)
 
-	allocated, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-2"})
+	allocated, _, chosen, err := ps.doWithVolcanoSchedule([]string{"Ascend1980-7"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if chosen == nil || chosen.Name != "batch-2" {
-		t.Fatalf("expected pod carrying the requested device, got %v", chosen)
+		t.Fatalf("expected the only unallocated pod, got %v", chosen)
 	}
 	if len(allocated) != 1 || allocated[0] != api.Ascend910+"-2" {
 		t.Fatalf("unexpected allocated devices: %v", allocated)
@@ -105,7 +126,6 @@ func TestDoWithVolcanoSchedulePrefersExactDeviceMatch(t *testing.T) {
 
 func TestDoWithVolcanoScheduleSkipsMountedCandidate(t *testing.T) {
 	prepareSelection(t)
-	// 请求的设备没有 pod 精确匹配，退化为按卡数匹配时必须跳过设备已被挂载的 pod
 	deviceHolders = func(ids []int) (map[int][]string, bool) {
 		holders := make(map[int][]string, len(ids))
 		for _, id := range ids {
@@ -130,7 +150,7 @@ func TestDoWithVolcanoScheduleSkipsMountedCandidate(t *testing.T) {
 	}
 }
 
-func TestDoWithVolcanoScheduleFallsBackToBlockedCandidate(t *testing.T) {
+func TestDoWithVolcanoScheduleRejectsOnlyMountedCandidate(t *testing.T) {
 	prepareSelection(t)
 	deviceHolders = func(ids []int) (map[int][]string, bool) {
 		holders := make(map[int][]string, len(ids))
@@ -142,11 +162,8 @@ func TestDoWithVolcanoScheduleFallsBackToBlockedCandidate(t *testing.T) {
 	ps := selectServer(t, []v1.Pod{selectPod("mounted", api.Ascend910+"-0", "100")})
 
 	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-5"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if chosen == nil || chosen.Name != "mounted" {
-		t.Fatalf("fallback must keep the only candidate so the guard can reject it, got %v", chosen)
+	if err == nil || chosen != nil || !strings.Contains(err.Error(), "no pending pod candidate") {
+		t.Fatalf("expected explicit no-candidate error, got chosen=%v err=%v", chosen, err)
 	}
 }
 
@@ -204,12 +221,159 @@ func TestDoWithVolcanoScheduleMarksPickedPodConsumed(t *testing.T) {
 	}
 }
 
+func TestDoWithVolcanoScheduleRejectsAmbiguousCandidates(t *testing.T) {
+	prepareSelection(t)
+	pods := []v1.Pod{
+		selectPod("pending-0", api.Ascend910+"-0", "100"),
+		selectPod("pending-1", api.Ascend910+"-1", "100"),
+	}
+	ps := selectServer(t, pods)
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-5"})
+	if err == nil || chosen != nil || !strings.Contains(err.Error(), "ambiguous pod candidates") {
+		t.Fatalf("expected ambiguity error, got chosen=%v err=%v", chosen, err)
+	}
+}
+
+func TestDoWithVolcanoScheduleExcludesPodAllocatedByPodResources(t *testing.T) {
+	prepareSelection(t)
+	pods := []v1.Pod{
+		selectPod("allocated", api.Ascend910+"-0", "100"),
+		selectPod("pending", api.Ascend910+"-1", "100"),
+	}
+	ps := selectServer(t, pods)
+	setStrictPodResources(t, map[string]PodDevice{
+		"argo_allocated": {
+			ResourceName:   ps.registeredResourceName(),
+			DeviceIds:      []string{api.Ascend910 + "-0"},
+			ContainerCount: 1,
+		},
+	}, nil)
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-5"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if chosen == nil || chosen.Name != "pending" {
+		t.Fatalf("pod already recorded by kubelet must be skipped, got %v", chosen)
+	}
+}
+
+func TestDoWithVolcanoScheduleAllowsLaterContainerOfSamePod(t *testing.T) {
+	prepareSelection(t)
+	pod := selectPodWithDevices("multi", api.Ascend910+"-0,"+api.Ascend910+"-1",
+		"18446744073709551615", 2, 2)
+	ps := selectServer(t, []v1.Pod{pod})
+	ps.markPodConsumed(pod.UID)
+	setStrictPodResources(t, map[string]PodDevice{
+		"argo_multi": {
+			ResourceName:   ps.registeredResourceName(),
+			DeviceIds:      []string{api.Ascend910 + "-0"},
+			ContainerCount: 1,
+		},
+	}, nil)
+
+	allocated, _, chosen, err := ps.doWithVolcanoSchedule([]string{"Ascend1980-7"})
+	if err != nil {
+		t.Fatalf("later container of same pod must stay eligible: %v", err)
+	}
+	if chosen == nil || chosen.Name != "multi" || len(allocated) != 2 {
+		t.Fatalf("unexpected result: chosen=%v allocated=%v", chosen, allocated)
+	}
+}
+
+func TestDoWithVolcanoScheduleExcludesCompletedMultiContainerPod(t *testing.T) {
+	prepareSelection(t)
+	pod := selectPodWithDevices("multi", api.Ascend910+"-0,"+api.Ascend910+"-1",
+		"18446744073709551615", 2, 2)
+	ps := selectServer(t, []v1.Pod{pod})
+	setStrictPodResources(t, map[string]PodDevice{
+		"argo_multi": {
+			ResourceName:   ps.registeredResourceName(),
+			DeviceIds:      []string{api.Ascend910 + "-0", api.Ascend910 + "-1"},
+			ContainerCount: 2,
+		},
+	}, nil)
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{"Ascend1980-7"})
+	if err == nil || chosen != nil || !strings.Contains(err.Error(), "no pending pod candidate") {
+		t.Fatalf("completed multi-container pod must not be a candidate, got chosen=%v err=%v", chosen, err)
+	}
+}
+
+func TestDoWithVolcanoScheduleUsesOnlyKubeletSnapshot(t *testing.T) {
+	prepareSelection(t)
+	candidate := selectPod("live", api.Ascend910+"-0", "100")
+	stale := selectPod("stale", api.Ascend910+"-1", "100")
+	ps := selectServer(t, []v1.Pod{candidate})
+	patchCache := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodListCache",
+		func(_ *kubeclient.ClientK8s) []v1.Pod { return []v1.Pod{stale, candidate} })
+	t.Cleanup(patchCache.Reset)
+	patchApiserver := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodList",
+		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) { return []v1.Pod{stale, candidate}, nil })
+	t.Cleanup(patchApiserver.Reset)
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-0"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if chosen == nil || chosen.Name != "live" {
+		t.Fatalf("selection must use the kubelet /pods snapshot, got %v", chosen)
+	}
+}
+
+func TestDoWithVolcanoScheduleRetriesPodListError(t *testing.T) {
+	prepareSelection(t)
+	volcanoSelectRetries = 2
+	ps := selectServer(t, nil)
+	calls := 0
+	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetKubeletActivePodList",
+		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) {
+			calls++
+			return nil, errors.New("kubelet unavailable")
+		})
+	t.Cleanup(patchLive.Reset)
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-0"})
+	if err == nil || chosen != nil || !strings.Contains(err.Error(), "get kubelet active pod list failed") {
+		t.Fatalf("expected pod list error, got chosen=%v err=%v", chosen, err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected bounded retry, got %d calls", calls)
+	}
+}
+
+func TestDoWithVolcanoScheduleFailsOnPodResourcesError(t *testing.T) {
+	prepareSelection(t)
+	ps := selectServer(t, []v1.Pod{selectPod("pending", api.Ascend910+"-0", "100")})
+	setStrictPodResources(t, nil, errors.New("pod resources unavailable"))
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-0"})
+	if err == nil || chosen != nil || !strings.Contains(err.Error(), "get strict pod resources failed") {
+		t.Fatalf("expected pod resources error, got chosen=%v err=%v", chosen, err)
+	}
+}
+
+func TestDoWithVolcanoScheduleKeepsFailedPodBlocked(t *testing.T) {
+	prepareSelection(t)
+	ps := selectServer(t, []v1.Pod{selectPod("pending", api.Ascend910+"-0", "100")})
+	patchUpdate := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodCacheAnnotation",
+		func(_ *kubeclient.ClientK8s, _ *v1.Pod, _ map[string]string) error {
+			return errors.New("patch failed")
+		})
+	t.Cleanup(patchUpdate.Reset)
+
+	_, _, chosen, err := ps.doWithVolcanoSchedule([]string{api.Ascend910 + "-0"})
+	if err == nil || chosen != nil || !strings.Contains(err.Error(), "update predicate time") {
+		t.Fatalf("expected predicate update error, got chosen=%v err=%v", chosen, err)
+	}
+	if !ps.podConsumed("uid-pending") {
+		t.Fatal("failed binding must keep the consumed marker to avoid rebinding the rejected pod")
+	}
+}
+
 func TestAllocateKeepsPodDeviceAnnotation(t *testing.T) {
 	prepareSelection(t)
-	common.ParamOption.RealCardType = api.Ascend910A
-	common.ParamOption.ShareCount = 0
-	common.ParamOption.SoftShareDevConfigDir = ""
-
 	pod := selectPod("no-rewrite", api.Ascend910+"-1", "5")
 	var writtenKeys []string
 	patchUpdate := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodCacheAnnotation",
@@ -220,12 +384,10 @@ func TestAllocateKeepsPodDeviceAnnotation(t *testing.T) {
 			return nil
 		})
 	t.Cleanup(patchUpdate.Reset)
-	patchCache := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodListCache",
-		func(_ *kubeclient.ClientK8s) []v1.Pod { return []v1.Pod{pod} })
-	t.Cleanup(patchCache.Reset)
-	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodList",
+	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetKubeletActivePodList",
 		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) { return []v1.Pod{pod}, nil })
 	t.Cleanup(patchLive.Reset)
+	setStrictPodResources(t, map[string]PodDevice{}, nil)
 	mockNpus := mockGetNPUs()
 	t.Cleanup(mockNpus.Reset)
 	mockSlow := mockSetSlowNodeNoticeEnv()

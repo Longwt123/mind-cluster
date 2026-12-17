@@ -28,8 +28,12 @@ func TestAllocateRejectsOccupiedDevice(t *testing.T) {
 	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetKubeletActivePodList",
 		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) { return []v1.Pod{pod}, nil })
 	defer patchLive.Reset()
+	var predicateUpdates []string
 	patchUpdate := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodCacheAnnotation",
-		func(_ *kubeclient.ClientK8s, _ *v1.Pod, _ map[string]string) error { return nil })
+		func(_ *kubeclient.ClientK8s, _ *v1.Pod, annotation map[string]string) error {
+			predicateUpdates = append(predicateUpdates, annotation[common.PodPredicateTime])
+			return nil
+		})
 	defer patchUpdate.Reset()
 	setStrictPodResources(t, map[string]PodDevice{}, nil)
 	mockGetNPUsFunc := mockGetNPUs()
@@ -53,8 +57,12 @@ func TestAllocateRejectsOccupiedDevice(t *testing.T) {
 	if len(ps.klt2RealDevMap) != 0 {
 		t.Fatalf("conflicting allocation changed device map: %v", ps.klt2RealDevMap)
 	}
-	if !ps.podConsumed(pod.UID) {
-		t.Fatal("failed binding must keep the consumed marker")
+	if ps.podConsumed(pod.UID) {
+		t.Fatal("failed allocation must unmark the consumed pod")
+	}
+	maxUint := strconv.FormatUint(math.MaxUint64, common.BaseDec)
+	if len(predicateUpdates) != 2 || predicateUpdates[0] != maxUint || predicateUpdates[1] != "5" {
+		t.Fatalf("failed allocation must restore predicate time, got %v", predicateUpdates)
 	}
 }
 
@@ -106,22 +114,20 @@ func TestAllocateRetryAfterConflict(t *testing.T) {
 		t.Fatalf("conflicting allocation changed device map: %v", ps.klt2RealDevMap)
 	}
 	maxUint := strconv.FormatUint(math.MaxUint64, common.BaseDec)
-	if len(predicateUpdates) != 1 || predicateUpdates[0] != maxUint {
-		t.Fatalf("failed binding must not roll back predicate time: %v", predicateUpdates)
+	if len(predicateUpdates) != 2 || predicateUpdates[0] != maxUint || predicateUpdates[1] != "5" {
+		t.Fatalf("failed binding must restore predicate time: %v", predicateUpdates)
 	}
-	if !ps.podConsumed(pod.UID) {
-		t.Fatal("failed binding must not release the rejected pod")
+	if ps.podConsumed(pod.UID) {
+		t.Fatal("failed binding must release the rejected pod")
 	}
 	if len(ps.reservations) != 0 {
 		t.Fatalf("conflicting allocation must not write a reservation: %v", ps.reservations)
 	}
 
 	occupied = false
-	newPod := selectPod("conflict-retry-new", api.Ascend910+"-1", "6")
-	livePods = []v1.Pod{newPod}
 	resp, err := ps.Allocate(context.Background(), request)
 	if err != nil {
-		t.Fatalf("retry with a new pod failed: %v", err)
+		t.Fatalf("retry with the same pod failed: %v", err)
 	}
 	if got := resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv]; got != "1" {
 		t.Fatalf("retry mounted wrong device: %s", got)
@@ -129,7 +135,131 @@ func TestAllocateRetryAfterConflict(t *testing.T) {
 	if got := ps.klt2RealDevMap[api.Ascend910+"-0"]; got != api.Ascend910+"-1" {
 		t.Fatalf("retry recorded wrong mapping: %s", got)
 	}
-	if len(predicateUpdates) != 2 || predicateUpdates[1] != maxUint {
+	if len(predicateUpdates) != 3 || predicateUpdates[2] != maxUint {
 		t.Fatalf("unexpected predicate updates: %v", predicateUpdates)
+	}
+	if !ps.podConsumed(pod.UID) {
+		t.Fatal("successful allocation must mark the pod consumed")
+	}
+}
+
+func TestAllocateWaitsForMountedCandidateRelease(t *testing.T) {
+	prepareSelection(t)
+	guardWaitRetries = 3
+	guardWaitInterval = 0
+	deviceHolders = func(ids []int) (map[int][]string, bool) {
+		holders := make(map[int][]string, len(ids))
+		for _, id := range ids {
+			holders[id] = []string{"ctr-old"}
+		}
+		return holders, true
+	}
+	scans := 0
+	freshDeviceHolders = func([]int) (map[int][]string, bool) {
+		scans++
+		if scans < 3 {
+			return map[int][]string{0: {"ctr-old"}}, true
+		}
+		return nil, true
+	}
+	pod := selectPod("teardown-race", api.Ascend910+"-0", "5")
+	livePods := []v1.Pod{pod}
+	var predicateUpdates []string
+	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetKubeletActivePodList",
+		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) { return livePods, nil })
+	t.Cleanup(patchLive.Reset)
+	patchUpdate := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodCacheAnnotation",
+		func(_ *kubeclient.ClientK8s, target *v1.Pod, annotation map[string]string) error {
+			value := annotation[common.PodPredicateTime]
+			predicateUpdates = append(predicateUpdates, value)
+			for i := range livePods {
+				if livePods[i].UID == target.UID {
+					livePods[i].Annotations[common.PodPredicateTime] = value
+				}
+			}
+			return nil
+		})
+	t.Cleanup(patchUpdate.Reset)
+	setStrictPodResources(t, map[string]PodDevice{}, nil)
+	mockGetNPUsFunc := mockGetNPUs()
+	t.Cleanup(mockGetNPUsFunc.Reset)
+	mockSlowNodeFunc := mockSetSlowNodeNoticeEnv()
+	t.Cleanup(mockSlowNodeFunc.Reset)
+
+	manager := device.NewHwAscend910Manager()
+	manager.SetKubeClient(&kubeclient.ClientK8s{})
+	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice}, manager)
+	request := &v1beta1.AllocateRequest{ContainerRequests: []*v1beta1.ContainerAllocateRequest{{
+		DevicesIDs: []string{api.Ascend910 + "-0"},
+	}}}
+	resp, err := ps.Allocate(context.Background(), request)
+	if err != nil {
+		t.Fatalf("teardown race should succeed after holder release: %v", err)
+	}
+	if scans != 3 {
+		t.Fatalf("expected guard to wait for holder release, scans=%d", scans)
+	}
+	if got := resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv]; got != "0" {
+		t.Fatalf("mounted wrong device: %s", got)
+	}
+	maxUint := strconv.FormatUint(math.MaxUint64, common.BaseDec)
+	if len(predicateUpdates) != 1 || predicateUpdates[0] != maxUint {
+		t.Fatalf("successful wait must keep predicate bound: %v", predicateUpdates)
+	}
+	if !ps.podConsumed(pod.UID) {
+		t.Fatal("successful allocation must mark the pod consumed")
+	}
+}
+
+func TestAllocateTimesOutOnOccupiedDeviceAndRollsBack(t *testing.T) {
+	prepareSelection(t)
+	guardWaitRetries = 2
+	guardWaitInterval = 0
+	deviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
+	scans := 0
+	freshDeviceHolders = func([]int) (map[int][]string, bool) {
+		scans++
+		return map[int][]string{1: {"moby-a"}}, true
+	}
+	pod := selectPod("still-occupied", api.Ascend910+"-1", "5")
+	livePods := []v1.Pod{pod}
+	var predicateUpdates []string
+	patchLive := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetKubeletActivePodList",
+		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) { return livePods, nil })
+	t.Cleanup(patchLive.Reset)
+	patchUpdate := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodCacheAnnotation",
+		func(_ *kubeclient.ClientK8s, _ *v1.Pod, annotation map[string]string) error {
+			predicateUpdates = append(predicateUpdates, annotation[common.PodPredicateTime])
+			return nil
+		})
+	t.Cleanup(patchUpdate.Reset)
+	setStrictPodResources(t, map[string]PodDevice{}, nil)
+	mockGetNPUsFunc := mockGetNPUs()
+	t.Cleanup(mockGetNPUsFunc.Reset)
+	mockSlowNodeFunc := mockSetSlowNodeNoticeEnv()
+	t.Cleanup(mockSlowNodeFunc.Reset)
+
+	manager := device.NewHwAscend910Manager()
+	manager.SetKubeClient(&kubeclient.ClientK8s{})
+	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice}, manager)
+	request := &v1beta1.AllocateRequest{ContainerRequests: []*v1beta1.ContainerAllocateRequest{{
+		DevicesIDs: []string{api.Ascend910 + "-0"},
+	}}}
+	_, err := ps.Allocate(context.Background(), request)
+	if err == nil || !strings.Contains(err.Error(), "already mounted") {
+		t.Fatalf("expected occupied error after wait timeout, got %v", err)
+	}
+	if scans != 2 {
+		t.Fatalf("expected bounded waits, scans=%d", scans)
+	}
+	if len(ps.reservations) != 0 || len(ps.klt2RealDevMap) != 0 {
+		t.Fatalf("failed allocation left state behind: reservations=%v map=%v", ps.reservations, ps.klt2RealDevMap)
+	}
+	maxUint := strconv.FormatUint(math.MaxUint64, common.BaseDec)
+	if len(predicateUpdates) != 2 || predicateUpdates[0] != maxUint || predicateUpdates[1] != "5" {
+		t.Fatalf("failed allocation must restore predicate time: %v", predicateUpdates)
+	}
+	if ps.podConsumed(pod.UID) {
+		t.Fatal("failed allocation must unmark consumed pod")
 	}
 }

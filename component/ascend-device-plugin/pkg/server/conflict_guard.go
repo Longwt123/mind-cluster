@@ -11,12 +11,16 @@ import (
 
 	"Ascend-device-plugin/pkg/common"
 	"Ascend-device-plugin/pkg/duplicatedetector"
+	"ascend-common/common-utils/hwlog"
 )
 
 const (
 	deviceReservationTTL = 15 * time.Minute
 	consumedPodTTL       = 30 * time.Minute
 )
+
+var guardWaitRetries = 8
+var guardWaitInterval = 500 * time.Millisecond
 
 var deviceHolders = duplicatedetector.DeviceHolders
 var freshDeviceHolders = duplicatedetector.DeviceHoldersFresh
@@ -76,17 +80,41 @@ func (ps *PluginServer) guardDeviceAllocation(deviceIDs []int, podUID types.UID,
 		common.IsSupportSoftShareDevice() || common.IsVirtualDev(ps.deviceType) {
 		return nil
 	}
+	retries := guardWaitRetries
+	if retries < 1 {
+		retries = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < retries; attempt++ {
+		err, retryable := ps.tryGuardDeviceAllocation(deviceIDs, podUID, requestKey)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable {
+			return err
+		}
+		if attempt < retries-1 {
+			hwlog.RunLog.Warnf("device allocation wait %d/%d: %v", attempt+1, retries, err)
+			time.Sleep(guardWaitInterval)
+		}
+	}
+	return lastErr
+}
+
+func (ps *PluginServer) tryGuardDeviceAllocation(deviceIDs []int, podUID types.UID,
+	requestKey string) (error, bool) {
 	// Check the runtime snapshot before taking the lock so a slow scan does not serialise Allocate calls.
 	holdersByDevice, ready := freshDeviceHolders(deviceIDs)
 	if !ready {
-		return fmt.Errorf("cannot verify device occupancy: container runtime snapshot is unavailable")
+		return fmt.Errorf("cannot verify device occupancy: container runtime snapshot is unavailable"), false
 	}
 	ps.reservationLock.Lock()
 	defer ps.reservationLock.Unlock()
 
 	for _, id := range deviceIDs {
 		if holders := holdersByDevice[id]; len(holders) > 0 {
-			return fmt.Errorf("device /dev/davinci%d is already mounted by containers %v", id, holders)
+			return fmt.Errorf("device /dev/davinci%d is already mounted by containers %v", id, holders), true
 		}
 		if reservation, ok := ps.reservations[id]; ok {
 			if podUID != "" && reservation.podUID == podUID {
@@ -94,17 +122,17 @@ func (ps *PluginServer) guardDeviceAllocation(deviceIDs []int, podUID types.UID,
 					continue
 				}
 				return fmt.Errorf("device /dev/davinci%d is already reserved for another container of pod %s",
-					id, podUID)
+					id, podUID), false
 			}
 			if ps.reservationActive(reservation) {
-				return fmt.Errorf("device /dev/davinci%d is reserved by pod %s", id, reservation.podUID)
+				return fmt.Errorf("device /dev/davinci%d is reserved by pod %s", id, reservation.podUID), false
 			}
 			delete(ps.reservations, id)
 		}
 	}
 	// Whole-node allocations carry no pod identity, so a reservation would outlive the pod.
 	if podUID == "" {
-		return nil
+		return nil, false
 	}
 	if ps.reservations == nil {
 		ps.reservations = make(map[int]deviceReservation)
@@ -113,7 +141,7 @@ func (ps *PluginServer) guardDeviceAllocation(deviceIDs []int, podUID types.UID,
 	for _, id := range deviceIDs {
 		ps.reservations[id] = deviceReservation{podUID: podUID, requestKey: requestKey, expiresAt: expiresAt}
 	}
-	return nil
+	return nil, false
 }
 
 // requestSignature canonicalises a kubelet request so that a retry of the same container matches.

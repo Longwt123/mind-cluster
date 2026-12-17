@@ -25,11 +25,15 @@ func setupGuardTest(t *testing.T) *PluginServer {
 	originalFresh := freshDeviceHolders
 	originalActive := activePodUIDs
 	originalOption := common.ParamOption
+	originalGuardRetries := guardWaitRetries
+	originalGuardInterval := guardWaitInterval
 	t.Cleanup(func() {
 		deviceHolders = originalHolders
 		freshDeviceHolders = originalFresh
 		activePodUIDs = originalActive
 		common.ParamOption = originalOption
+		guardWaitRetries = originalGuardRetries
+		guardWaitInterval = originalGuardInterval
 	})
 	common.ParamOption.UseVolcanoType = true
 	common.ParamOption.PresetVDevice = true
@@ -37,6 +41,8 @@ func setupGuardTest(t *testing.T) *PluginServer {
 	common.ParamOption.SoftShareDevConfigDir = ""
 	deviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
 	freshDeviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
+	guardWaitRetries = 1
+	guardWaitInterval = 0
 	setGuardActivePods()
 	activePodUIDs = func(*PluginServer, bool) ([]types.UID, bool) { return guardActivePods, true }
 	return &PluginServer{deviceType: "Ascend910", reservations: make(map[int]deviceReservation)}
@@ -68,6 +74,72 @@ func TestGuardDeviceAllocationRejectsOccupiedDevice(t *testing.T) {
 	}
 	if len(ps.reservations) != 0 {
 		t.Fatal("rejected allocation must not create a reservation")
+	}
+}
+
+func TestGuardDeviceAllocationWaitsForHolderRelease(t *testing.T) {
+	ps := setupGuardTest(t)
+	guardWaitRetries = 3
+	guardWaitInterval = 0
+	scans := 0
+	freshDeviceHolders = func([]int) (map[int][]string, bool) {
+		scans++
+		if scans < 3 {
+			return map[int][]string{0: {"ctr-old"}}, true
+		}
+		return nil, true
+	}
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a", ""); err != nil {
+		t.Fatalf("device released within the wait window was rejected: %v", err)
+	}
+	if scans != 3 {
+		t.Fatalf("expected three holder scans, got %d", scans)
+	}
+	if ps.reservations[0].podUID != "pod-a" {
+		t.Fatalf("device was not reserved after holder release: %+v", ps.reservations)
+	}
+}
+
+func TestGuardDeviceAllocationTimesOutOnHolder(t *testing.T) {
+	ps := setupGuardTest(t)
+	guardWaitRetries = 3
+	guardWaitInterval = 0
+	scans := 0
+	freshDeviceHolders = func([]int) (map[int][]string, bool) {
+		scans++
+		return map[int][]string{0: {"ctr-old"}}, true
+	}
+	err := ps.guardDeviceAllocation([]int{0}, "pod-a", "")
+	if err == nil || !strings.Contains(err.Error(), "already mounted") {
+		t.Fatalf("expected occupied device error after bounded wait, got %v", err)
+	}
+	if scans != 3 {
+		t.Fatalf("expected bounded holder scans, got %d", scans)
+	}
+	if len(ps.reservations) != 0 {
+		t.Fatalf("timed out allocation must not create a reservation: %+v", ps.reservations)
+	}
+}
+
+func TestGuardDeviceAllocationDoesNotWaitForReservation(t *testing.T) {
+	ps := setupGuardTest(t)
+	guardWaitRetries = 4
+	guardWaitInterval = 0
+	setGuardActivePods("pod-b")
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-b", "1"); err != nil {
+		t.Fatalf("free device rejected: %v", err)
+	}
+	scans := 0
+	freshDeviceHolders = func([]int) (map[int][]string, bool) {
+		scans++
+		return nil, true
+	}
+	if err := ps.guardDeviceAllocation([]int{0}, "pod-a", "1"); err == nil ||
+		!strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("expected reservation conflict, got %v", err)
+	}
+	if scans != 1 {
+		t.Fatalf("reservation conflict must not retry holder scans, got %d", scans)
 	}
 }
 

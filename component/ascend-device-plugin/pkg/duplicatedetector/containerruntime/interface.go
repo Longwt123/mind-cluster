@@ -25,6 +25,7 @@ import (
 
 	"github.com/containerd/containerd"
 	"github.com/containerd/containerd/api/services/tasks/v1"
+	tasktypes "github.com/containerd/containerd/api/types/task"
 
 	"Ascend-device-plugin/pkg/duplicatedetector/types"
 	"Ascend-device-plugin/pkg/kubeclient"
@@ -55,8 +56,17 @@ func (c *ociClient) ParseSingleContainer(ctx context.Context, containerID string
 		return nil, err
 	}
 
-	if task.GetProcess() == nil {
+	process := task.GetProcess()
+	if process == nil {
 		return nil, fmt.Errorf("task not found for container %s", containerID)
+	}
+	if process.GetStatus() == tasktypes.Status_STOPPED {
+		return &types.ContainerNPUInfo{ID: containerID}, nil
+	}
+	if process.GetStatus() == tasktypes.Status_UNKNOWN {
+		// UNKNOWN is transient; the spec still reports which cards the container holds, so keep
+		// counting them instead of failing the whole snapshot and suppressing every free device.
+		hwlog.RunLog.Warnf("task status is unknown for container %s, counting devices from its spec", containerID)
 	}
 
 	ctr, err := c.client.LoadContainer(ctx, containerID)

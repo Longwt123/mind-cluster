@@ -662,10 +662,16 @@ func (tool *AscendTools) getDevStatesDevSet(classifyDevs map[string][]*common.Np
 	}
 	for devType, classifyDev := range classifyDevs {
 		partDevStatusSet := tool.groupDevsByStatus(classifyDev, tool.name)
+		externallyOccupied := sets.String{}
+		for _, device := range classifyDev {
+			if device.ExternalOccupied {
+				externallyOccupied.Insert(device.DeviceName)
+			}
+		}
 		allDevices = allDevices.Union(partDevStatusSet.AllDevices)
 		kltUsedDevices := tool.getUsedDevices(classifyDev)
 		kltUsedDevices = tool.filterSoftShareDevices(kltUsedDevices, classifyDev, chipMemory)
-		freeDevs := partDevStatusSet.HealthDevices.Difference(kltUsedDevices)
+		freeDevs := partDevStatusSet.HealthDevices.Difference(kltUsedDevices).Difference(externallyOccupied)
 		if !common.ParamOption.PresetVDevice {
 			freeDevs = freeDevs.Difference(podUsedDev)
 		}

@@ -31,31 +31,88 @@ import (
 )
 
 var (
-	manager *Manager
-	once    sync.Once
+	manager     *Manager
+	once        sync.Once
+	managerLock sync.RWMutex
 )
+
+const occupancyRefreshInterval = 5 * time.Second
 
 // CheckDuplicateDevices checks for duplicate NPU devices and logs the results
 func CheckDuplicateDevices(ctx context.Context, config *types.DetectorConfig) {
 	once.Do(func() {
-		var err error
-		manager, err = NewManager(config)
+		detector, err := NewManager(config)
 		if err != nil {
 			hwlog.RunLog.Errorf("Failed to create manager: %v", err)
+			return
 		}
+		managerLock.Lock()
+		manager = detector
+		managerLock.Unlock()
 	})
-	if manager == nil {
+	managerLock.RLock()
+	current := manager
+	managerLock.RUnlock()
+	if current == nil {
 		hwlog.RunLog.Error("manager is nil")
 		return
 	}
-	go manager.Start(ctx)
+	go current.Start(ctx)
+}
+
+// DeviceHolders refreshes the runtime snapshot and returns holders for the requested devices.
+func DeviceHolders(deviceIDs []int) (map[int][]string, bool) {
+	return deviceHoldersWithRefresh(deviceIDs, false)
+}
+
+// DeviceHoldersFresh rescans the runtime before returning holders so allocation never trusts a stale cache.
+func DeviceHoldersFresh(deviceIDs []int) (map[int][]string, bool) {
+	return deviceHoldersWithRefresh(deviceIDs, true)
+}
+
+func deviceHoldersWithRefresh(deviceIDs []int, fresh bool) (map[int][]string, bool) {
+	managerLock.RLock()
+	current := manager
+	managerLock.RUnlock()
+	if current == nil || current.cache == nil || current.client == nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var err error
+	if fresh {
+		err = current.refreshContainers(ctx)
+	} else {
+		err = current.refreshThrottled(ctx)
+	}
+	if err != nil {
+		hwlog.RunLog.Errorf("failed to refresh device occupancy: %v", err)
+		return nil, false
+	}
+	holders := make(map[int][]string, len(deviceIDs))
+	for _, id := range deviceIDs {
+		holders[id] = current.cache.DeviceContainers(id)
+	}
+	return holders, true
+}
+
+// UnmanagedDevices reads devices mounted by containers that are not backed by a live pod.
+func UnmanagedDevices(podActive func(podNS, podName string) bool) ([]int, bool) {
+	managerLock.RLock()
+	defer managerLock.RUnlock()
+	if manager == nil || manager.cache == nil {
+		return nil, false
+	}
+	return manager.cache.UnmanagedDeviceIDs(podActive), true
 }
 
 // Manager manages the duplicate NPU device detection functionality
 type Manager struct {
-	client    containerruntime.Client
-	cache     *cache.ContainerCache
-	isRunning bool
+	client      containerruntime.Client
+	cache       *cache.ContainerCache
+	isRunning   bool
+	refreshLock sync.Mutex
+	lastRefresh time.Time
 }
 
 // NewManager creates a new duplicate detection Manager
@@ -84,7 +141,7 @@ func (m *Manager) Start(ctx context.Context) {
 
 	hwlog.RunLog.Info("starting duplicate NPU device detection manager...")
 
-	if err := m.scanAllContainers(ctx); err != nil {
+	if err := m.refreshContainers(ctx); err != nil {
 		hwlog.RunLog.Errorf("failed to initialize detector: %v", err)
 		return
 	}
@@ -112,12 +169,30 @@ func (m *Manager) watchContainerEvents(ctx context.Context) {
 	})
 }
 
+func (m *Manager) refreshContainers(ctx context.Context) error {
+	m.refreshLock.Lock()
+	defer m.refreshLock.Unlock()
+	return m.scanAllContainers(ctx)
+}
+
+// refreshThrottled rescans at most every occupancyRefreshInterval; the event watcher keeps the
+// cache current in between, so per-request callers no longer trigger a full runtime scan each.
+func (m *Manager) refreshThrottled(ctx context.Context) error {
+	m.refreshLock.Lock()
+	defer m.refreshLock.Unlock()
+	if time.Since(m.lastRefresh) < occupancyRefreshInterval {
+		return nil
+	}
+	return m.scanAllContainers(ctx)
+}
+
 func (m *Manager) scanAllContainers(ctx context.Context) error {
 	hwlog.RunLog.Info("initializing duplicate NPU device detector...")
 	result, err := m.client.ParseAllContainers(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to parse containers: %w", err)
 	}
+	m.lastRefresh = time.Now()
 	duplicates := m.cache.StoreAllAndFindDuplicates(result)
 	for _, dup := range duplicates {
 		m.logDuplicate(dup)

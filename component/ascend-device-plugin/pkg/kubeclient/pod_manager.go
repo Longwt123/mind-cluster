@@ -73,6 +73,12 @@ func (ki *ClientK8s) getChannel() PodManager {
 	return ki.apiserver
 }
 
+// GetKubeletActivePodList always reads the live pod snapshot from kubelet /pods.
+func (ki *ClientK8s) GetKubeletActivePodList() ([]v1.Pod, error) {
+	ki.initPodManagers()
+	return ki.kubelet.GetActivePodList()
+}
+
 func (a *Apiserver) GetPod(ctx context.Context, pod *v1.Pod) (*v1.Pod, error) {
 	return a.client.getPodFromApiserver(ctx, pod)
 }

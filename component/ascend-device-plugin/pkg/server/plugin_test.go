@@ -107,6 +107,8 @@ func init() {
 		OnlyToStdout: true,
 	}
 	hwlog.InitRunLogger(&hwLogConfig, context.Background())
+	deviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
+	freshDeviceHolders = func([]int) (map[int][]string, bool) { return nil, true }
 	common.ParamOption.PresetVDevice = true
 }
 
@@ -312,8 +314,14 @@ func TestGenerateAllDeviceMap(t *testing.T) {
 		tests := buildGenerateAllDeviceMapTestCases()
 		for _, tt := range tests {
 			convey.Convey(tt.name, func() {
-				patchSoftShare := gomonkey.ApplyFuncReturn(common.IsSupportSoftShareDevice, tt.supportSoftShare)
-				defer patchSoftShare.Reset()
+				originalOption := common.ParamOption
+				common.ParamOption.ShareCount = 0
+				common.ParamOption.SoftShareDevConfigDir = ""
+				if tt.supportSoftShare {
+					common.ParamOption.ShareCount = api.SoftShareDeviceCount
+					common.ParamOption.SoftShareDevConfigDir = "/tmp"
+				}
+				defer func() { common.ParamOption = originalOption }()
 
 				ps.cachedLock.Lock()
 				ps.cachedDevices = tt.cachedDevices
@@ -395,12 +403,12 @@ func TestAllocateRequestPhysicalDevice(t *testing.T) {
 			ps.deepCopyDevice(devices)
 			deviceID := "1"
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-" + deviceID}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-" + deviceID}}}
 			resp, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(resp, convey.ShouldNotBeNil)
 			convey.So(len(resp.ContainerResponses), convey.ShouldEqual, 1)
-			convey.So(resp.ContainerResponses[0].Envs["ASCEND_VISIBLE_DEVICES"], convey.ShouldEqual, "")
+			convey.So(resp.ContainerResponses[0].Envs["ASCEND_VISIBLE_DEVICES"], convey.ShouldEqual, "1")
 			convey.So(resp.ContainerResponses[0].Envs["ASCEND_RUNTIME_OPTIONS"], convey.ShouldBeEmpty)
 		})
 	})
@@ -417,14 +425,14 @@ func TestAllocateRequestVirtualDevice(t *testing.T) {
 		convey.Convey("request more than 1 virtual device", func() {
 			ps.cachedDevices = []common.NpuDevice{{DevType: common.Ascend910vir2, DeviceName: "Ascend910-2c-100-0"}}
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-0", "Ascend910-2c-100-1"}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-0", "Ascend910-2c-100-1"}}}
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
 		convey.Convey("request virtual device not exist", func() {
 			ps.cachedDevices = []common.NpuDevice{{DevType: common.Ascend910vir2, DeviceName: "Ascend910-2c-100-0"}}
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-1"}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-2c-100-1"}}}
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
@@ -436,77 +444,76 @@ func TestAllocateRequestVirtualDevice(t *testing.T) {
 			ps.cachedDevices = []common.NpuDevice{{DevType: common.Ascend910vir2,
 				DeviceName: api.Ascend910 + "-2c-" + deviceID + "-0"}}
 			requests.ContainerRequests = []*v1beta1.
-			ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-2c-" + deviceID + "-0"}}}
+				ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-2c-" + deviceID + "-0"}}}
 			resp, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(resp, convey.ShouldNotBeNil)
 			convey.So(len(resp.ContainerResponses), convey.ShouldEqual, 1)
-			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "")
-			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "")
+			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "100")
 		})
 	})
 }
 
-// TestAllocateWithVolcano1 for test the Allocate request physical device with volcano, not get valid oldest pod
+// TestAllocateWithVolcano1 for test the Allocate request physical device with volcano, not get valid pod
 func TestAllocateWithVolcano1(t *testing.T) {
-	ps := NewPluginServer(api.Ascend910, devices, nil, device.NewHwAscend910Manager())
-	common.ParamOption.UseVolcanoType = true
+	prepareSelection(t)
+	manager := device.NewHwAscend910Manager()
+	manager.SetKubeClient(&kubeclient.ClientK8s{})
+	ps := NewPluginServer(api.Ascend910, devices, nil, manager)
 	var requests v1beta1.AllocateRequest
 	requests.ContainerRequests = []*v1beta1.ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-0"}}}
 	convey.Convey("with volcano", t, func() {
 		mockGetNPUsFunc := mockGetNPUs()
 		defer mockGetNPUsFunc.Reset()
 		convey.Convey("GetPodList failed", func() {
-			mockActivePodList := mockGetActivePodListCache(nil)
-			defer mockActivePodList.Reset()
-			mockActivePod := mockGetActivePodList(nil, nil)
+			mockActivePod := mockGetKubeletActivePodList(nil, fmt.Errorf("err"))
 			defer mockActivePod.Reset()
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
-		convey.Convey("oldestPod is nil", func() {
-			mockActivePodList := mockGetActivePodListCache(mockPods)
-			defer mockActivePodList.Reset()
-			mockActivePod := mockGetActivePodList(mockPods, nil)
+		convey.Convey("no candidate pod", func() {
+			mockActivePod := mockGetKubeletActivePodList(mockPods, nil)
 			defer mockActivePod.Reset()
-			mockFilter := mockFilterPods(nil)
-			defer mockFilter.Reset()
+			setStrictPodResources(t, map[string]PodDevice{}, nil)
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
 	})
 }
 
-// TestAllocateWithVolcano2 for test the Allocate request physical device with volcano, get oldest pod
+// TestAllocateWithVolcano2 for test the Allocate request physical device with volcano, bind unique pod
 func TestAllocateWithVolcano2(t *testing.T) {
-	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice},
-		device.NewHwAscend910Manager())
-	common.ParamOption.UseVolcanoType = true
+	prepareSelection(t)
+	manager := device.NewHwAscend910Manager()
+	manager.SetKubeClient(&kubeclient.ClientK8s{})
+	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice}, manager)
 	var requests v1beta1.AllocateRequest
 	requests.ContainerRequests = []*v1beta1.ContainerAllocateRequest{{DevicesIDs: []string{"Ascend910-0"}}}
 	convey.Convey("test AllocateWithVolcano", t, func() {
-		mockActivePodList := mockGetActivePodListCache(mockPods)
-		defer mockActivePodList.Reset()
 		mockGetNPUsFunc := mockGetNPUs()
 		defer mockGetNPUsFunc.Reset()
 		convey.Convey("TryUpdatePodAnnotation failed", func() {
-			mockPodSlice := []v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "test",
-				Annotations: map[string]string{common.PodPredicateTime: "5",
-					api.HuaweiAscend910: api.Ascend910 + "-0"}}}}
-			mockFilter := mockFilterPods(mockPodSlice)
-			defer mockFilter.Reset()
-			mockUpdatePod := mockTryUpdatePodAnnotation(fmt.Errorf("err"))
+			pod := selectPod("test", api.Ascend910+"-0", "5")
+			mockActivePod := mockGetKubeletActivePodList([]v1.Pod{pod}, nil)
+			defer mockActivePod.Reset()
+			setStrictPodResources(t, map[string]PodDevice{}, nil)
+			mockUpdatePod := gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)),
+				"TryUpdatePodCacheAnnotation", func(_ *kubeclient.ClientK8s, _ *v1.Pod,
+					_ map[string]string) error {
+					return fmt.Errorf("err")
+				})
 			defer mockUpdatePod.Reset()
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
 		convey.Convey("common.GetDeviceFromPodAnnotation failed", func() {
-			mockPodSlice := []v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "test",
-				Annotations: map[string]string{common.PodPredicateTime: "5",
-					api.ResourceNamePrefix + common.Ascend910vir2: api.Ascend910 + "-2c-180-3"}}}}
-			mockFilter := mockFilterPods(mockPodSlice)
-			defer mockFilter.Reset()
-			mockUpdatePod := mockTryUpdatePodAnnotation(nil)
+			pod := selectPod("test", api.Ascend910+"-0", "5")
+			pod.Annotations = map[string]string{common.PodPredicateTime: "5",
+				api.ResourceNamePrefix + common.Ascend910vir2: api.Ascend910 + "-2c-180-3"}
+			mockActivePod := mockGetKubeletActivePodList([]v1.Pod{pod}, nil)
+			defer mockActivePod.Reset()
+			setStrictPodResources(t, map[string]PodDevice{}, nil)
+			mockUpdatePod := mockTryUpdatePodCacheAnnotation(nil)
 			defer mockUpdatePod.Reset()
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
@@ -516,37 +523,37 @@ func TestAllocateWithVolcano2(t *testing.T) {
 
 // TestAllocateWithVolcano3 for test the Allocate request physical device with volcano, part 3
 func TestAllocateWithVolcano3(t *testing.T) {
-	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice},
-		device.NewHwAscend910Manager())
-	common.ParamOption.UseVolcanoType = true
+	prepareSelection(t)
+	manager := device.NewHwAscend910Manager()
+	manager.SetKubeClient(&kubeclient.ClientK8s{})
+	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice}, manager)
 	var requests v1beta1.AllocateRequest
 	requests.ContainerRequests = []*v1beta1.ContainerAllocateRequest{{DevicesIDs: []string{api.Ascend910 + "-0"}}}
 	convey.Convey("test AllocateWithVolcano", t, func() {
-		mockActivePodList := mockGetActivePodListCache(mockPods)
-		defer mockActivePodList.Reset()
-		mockUpdatePod := mockTryUpdatePodAnnotation(nil)
+		mockUpdatePod := mockTryUpdatePodCacheAnnotation(nil)
 		defer mockUpdatePod.Reset()
 		mockSlowNodeFunc := mockSetSlowNodeNoticeEnv()
 		defer mockSlowNodeFunc.Reset()
 		mockGetNPUsFunc := mockGetNPUs()
 		defer mockGetNPUsFunc.Reset()
 		convey.Convey("with volcano GetDeviceListID failed", func() {
-			mockPodSlice := []v1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "test",
-				Annotations: map[string]string{common.PodPredicateTime: "5",
-					api.HuaweiAscend910: api.Ascend910}}}}
-			mockFilter := mockFilterPods(mockPodSlice)
-			defer mockFilter.Reset()
+			pod := selectPod("test", api.Ascend910, "5")
+			mockActivePod := mockGetKubeletActivePodList([]v1.Pod{pod}, nil)
+			defer mockActivePod.Reset()
+			setStrictPodResources(t, map[string]PodDevice{}, nil)
 			_, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldNotBeNil)
 		})
 		convey.Convey("with volcano run ok", func() {
-			mockFilter := mockFilterPods(mockPods)
-			defer mockFilter.Reset()
+			pod := selectPod("test-ok", api.Ascend910+"-1", "5")
+			mockActivePod := mockGetKubeletActivePodList([]v1.Pod{pod}, nil)
+			defer mockActivePod.Reset()
+			setStrictPodResources(t, map[string]PodDevice{}, nil)
 			resp, err := ps.Allocate(context.Background(), &requests)
 			convey.So(err, convey.ShouldBeNil)
 			convey.So(resp, convey.ShouldNotBeNil)
 			convey.So(len(resp.ContainerResponses), convey.ShouldEqual, 1)
-			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "")
+			convey.So(resp.ContainerResponses[0].Envs[api.AscendVisibleDevicesEnv], convey.ShouldEqual, "1")
 			_, err = ps.GetRealAllocateDevicesFromMap([]string{api.Ascend910 + "-2"})
 			convey.So(err, convey.ShouldNotBeNil)
 			realAllocate, err := ps.GetRealAllocateDevicesFromMap([]string{api.Ascend910 + "-0"})
@@ -704,13 +711,16 @@ func TestDestroyNotUsedVNPU(t *testing.T) {
 
 // TestDoWithVolcanoSchedule for testDoWithVolcanoSchedule
 func TestDoWithVolcanoSchedule(t *testing.T) {
-	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice},
-		device.NewHwAscend910Manager())
+	prepareSelection(t)
+	common.ParamOption.PresetVDevice = false
+	manager := device.NewHwAscend910Manager()
+	manager.SetKubeClient(&kubeclient.ClientK8s{})
+	ps := NewPluginServer(api.Ascend910, devices, []string{common.HiAIManagerDevice}, manager)
 	devicesIDs := []string{""}
 	podList := getMockPodList()
-	common.ParamOption.PresetVDevice = false
-	mockActivePodList := mockGetActivePodListCache(podList)
-	mockUpdatePod := mockTryUpdatePodAnnotation(nil)
+	mockActivePodList := mockGetKubeletActivePodList(podList, nil)
+	mockUpdatePod := mockTryUpdatePodCacheAnnotation(nil)
+	setStrictPodResources(t, map[string]PodDevice{}, nil)
 	mockDestroy := gomonkey.ApplyMethod(reflect.TypeOf(new(PluginServer)), "DestroyNotUsedVNPU",
 		func(_ *PluginServer) error {
 			return nil
@@ -725,11 +735,10 @@ func TestDoWithVolcanoSchedule(t *testing.T) {
 	defer mockActivePodList.Reset()
 	convey.Convey("test DoWithVolcanoSchedule", t, func() {
 		convey.Convey("DoWithVolcanoSchedule success", func() {
-			_, _, err := ps.useVolcano(devicesIDs)
+			_, _, _, err := ps.useVolcano(devicesIDs)
 			convey.So(err, convey.ShouldBeNil)
 		})
 	})
-	common.ParamOption.PresetVDevice = true
 }
 
 // TestStrategyForSendStats for strategyForSendStats
@@ -1091,26 +1100,14 @@ func mockGetNPUs() *gomonkey.Patches {
 		})
 }
 
-func mockGetActivePodListCache(mockPods []v1.Pod) *gomonkey.Patches {
-	return gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodListCache",
-		func(_ *kubeclient.ClientK8s) []v1.Pod { return mockPods })
-}
-
-func mockTryUpdatePodAnnotation(err error) *gomonkey.Patches {
-	return gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodAnnotation",
+func mockTryUpdatePodCacheAnnotation(err error) *gomonkey.Patches {
+	return gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "TryUpdatePodCacheAnnotation",
 		func(_ *kubeclient.ClientK8s, _ *v1.Pod, _ map[string]string) error { return err })
 }
 
-func mockGetActivePodList(mockPods []v1.Pod, err error) *gomonkey.Patches {
-	return gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetActivePodList",
+func mockGetKubeletActivePodList(mockPods []v1.Pod, err error) *gomonkey.Patches {
+	return gomonkey.ApplyMethod(reflect.TypeOf(new(kubeclient.ClientK8s)), "GetKubeletActivePodList",
 		func(_ *kubeclient.ClientK8s) ([]v1.Pod, error) { return mockPods, err })
-}
-
-func mockFilterPods(mockPods []v1.Pod) *gomonkey.Patches {
-	return gomonkey.ApplyFunc(common.FilterPods, func(pods []v1.Pod, deviceType string,
-		conditionFunc func(pod *v1.Pod) bool) []v1.Pod {
-		return mockPods
-	})
 }
 
 const (
@@ -1177,7 +1174,8 @@ func buildGetKltAndRealAllocateDevTestCaseTestCases() []getKltAndRealAllocateDev
 
 func TestGetKltAndRealAllocateDev(t *testing.T) {
 	testCases := buildGetKltAndRealAllocateDevTestCaseTestCases()
-	patch := gomonkey.ApplyGlobalVar(&common.ParamOption, common.Option{PresetVDevice: true}).
+	patch := gomonkey.ApplyGlobalVar(&common.ParamOption, common.Option{PresetVDevice: true,
+		RealCardType: api.Ascend910B}).
 		ApplyPrivateMethod(&PluginServer{}, "updateAllocMap", func(*PluginServer, []string, []string) {}).
 		ApplyMethod(&PluginServer{}, "GetRealAllocateDevicesFromMap",
 			func(*PluginServer, []string) ([]string, error) { return nil, fakeErr }).

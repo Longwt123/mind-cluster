@@ -116,6 +116,7 @@ type NpuDevice struct {
 	SuperDeviceID          uint32
 	Status                 string
 	PodUsed                bool            // PodUsed indicates whether this chip is used by kubelet
+	ExternalOccupied       bool            // ExternalOccupied excludes non-Kubernetes holders from Volcano scheduling
 	LevelList              []api.RankLevel // rank level info in rank table for A5
 	UsedAicoreQuota        int             // used aicore quota
 	UsedHbmQuota           int             // used hbm quota

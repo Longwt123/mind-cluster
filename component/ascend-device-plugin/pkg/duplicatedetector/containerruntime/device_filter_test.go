@@ -172,7 +172,7 @@ func TestFilterNPUDevicesMultipleNPU(t *testing.T) {
 }
 
 func TestFilterNPUDevicesMinorExceedsMax(t *testing.T) {
-	convey.Convey("10-minor exceeds max should return nil", t, func() {
+	convey.Convey("10-minor exceeds max should be skipped", t, func() {
 		spec := &oci.Spec{
 			Linux: &specs.Linux{
 				Resources: &specs.LinuxResources{
@@ -186,7 +186,27 @@ func TestFilterNPUDevicesMinorExceedsMax(t *testing.T) {
 			sets.NewString(mockMajorIDStr), nil)
 		defer patch.Reset()
 		result := filterNPUDevices(spec)
-		convey.So(result, convey.ShouldBeNil)
+		convey.So(result, convey.ShouldResemble, []int{})
+	})
+}
+
+func TestFilterNPUDevicesSkipsOnlyInvalidMinor(t *testing.T) {
+	convey.Convey("11-invalid minor should not hide valid devices", t, func() {
+		spec := &oci.Spec{
+			Linux: &specs.Linux{
+				Resources: &specs.LinuxResources{
+					Devices: []specs.LinuxDeviceCgroup{
+						{Type: "c", Major: int64Ptr(195), Minor: int64Ptr(1<<32 + 1)},
+						{Type: "c", Major: int64Ptr(195), Minor: int64Ptr(0)},
+					},
+				},
+			},
+		}
+		patch := gomonkey.ApplyFuncReturn(getNPUMajorID,
+			sets.NewString(mockMajorIDStr), nil)
+		defer patch.Reset()
+		result := filterNPUDevices(spec)
+		convey.So(result, convey.ShouldResemble, []int{0})
 	})
 }
 
@@ -260,14 +280,48 @@ func TestGetNPUMajorIDMixedDevices(t *testing.T) {
 
 func TestNpuMajorCached(t *testing.T) {
 	convey.Convey("01-should return cached major ids", t, func() {
-		// Note: This test depends on sync.Once not being initialized yet.
-		// If it runs after other tests that trigger npuMajor(), the mock won't take effect
-		// and npuMajor() will return the cached value from previous calls.
-		// In that case, we just verify that npuMajor() returns a non-nil result.
-		patches := gomonkey.ApplyFuncReturn(getNPUMajorID, sets.NewString("123", "456"), nil)
+		npuMajorLock.Lock()
+		original := npuMajorID
+		npuMajorID = sets.NewString("195")
+		npuMajorLock.Unlock()
+		t.Cleanup(func() {
+			npuMajorLock.Lock()
+			npuMajorID = original
+			npuMajorLock.Unlock()
+		})
+		patches := gomonkey.ApplyFunc(getNPUMajorID, func() (sets.String, error) {
+			return nil, errors.New("must not reload cached ids")
+		})
 		defer patches.Reset()
 		result := npuMajor()
-		convey.So(result, convey.ShouldNotBeNil)
+		convey.So(result.Has("195"), convey.ShouldBeTrue)
+	})
+}
+
+func TestNpuMajorRetriesAfterFailure(t *testing.T) {
+	convey.Convey("02-should retry after failed load", t, func() {
+		npuMajorLock.Lock()
+		original := npuMajorID
+		npuMajorID = nil
+		npuMajorLock.Unlock()
+		t.Cleanup(func() {
+			npuMajorLock.Lock()
+			npuMajorID = original
+			npuMajorLock.Unlock()
+		})
+		calls := 0
+		patches := gomonkey.ApplyFunc(getNPUMajorID, func() (sets.String, error) {
+			calls++
+			if calls == 1 {
+				return nil, errors.New("temporary read failure")
+			}
+			return sets.NewString("195"), nil
+		})
+		defer patches.Reset()
+		convey.So(npuMajor(), convey.ShouldBeNil)
+		result := npuMajor()
+		convey.So(calls, convey.ShouldEqual, 2)
+		convey.So(result.Has("195"), convey.ShouldBeTrue)
 	})
 }
 

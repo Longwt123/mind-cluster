@@ -30,6 +30,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
@@ -158,6 +159,14 @@ func (ps *PluginServer) generateAllDeviceMap() map[string]string {
 	klDev := sets.String{}
 	ps.allocMapLock.RLock()
 	ps.cachedLock.RLock()
+	if len(ps.klt2RealDevMap) == 0 {
+		for _, dev := range ps.cachedDevices {
+			vol2kltMap[dev.DeviceName] = dev.DeviceName
+		}
+		ps.allocMapLock.RUnlock()
+		ps.cachedLock.RUnlock()
+		return vol2kltMap
+	}
 	vol2KlDevMap := make(map[string]string, len(ps.klt2RealDevMap))
 	for k, r := range ps.klt2RealDevMap {
 		// Soft share: real → real, avoiding the introduction of virtual device ID mapping
@@ -398,7 +407,7 @@ func (ps *PluginServer) checkAllocateRequest(requests *v1beta1.AllocateRequest) 
 		if len(rqt.DevicesIDs) > common.MaxDevicesNum*common.MinAICoreNum {
 			return fmt.Errorf("the devices can't bigger than %d", common.MaxDevicesNum)
 		}
-		allocateDevices := customname.ReplaceDeviceInnerName(ps.deviceType, rqt.DevicesIDs)
+		allocateDevices := replaceInnerDeviceNames(ps.deviceType, rqt.DevicesIDs)
 		for _, deviceName := range allocateDevices {
 			if len(deviceName) > common.MaxDeviceNameLen {
 				return fmt.Errorf("length of device name %d is invalid", len(deviceName))
@@ -423,46 +432,9 @@ func (ps *PluginServer) checkAllocateRequest(requests *v1beta1.AllocateRequest) 
 	return nil
 }
 
-func getPredicateTimeFromPodAnnotation(pod *v1.Pod) uint64 {
-	assumeTimeStr, ok := pod.Annotations[common.PodPredicateTime]
-	if !ok {
-		hwlog.RunLog.Warnf("volcano not write timestamp, pod Name: %s", pod.Name)
-		return math.MaxUint64
-	}
-	if len(assumeTimeStr) > common.PodAnnotationMaxLength {
-		hwlog.RunLog.Warnf("timestamp fmt invalid, pod Name: %s", pod.Name)
-		return math.MaxUint64
-	}
-	predicateTime, err := strconv.ParseUint(assumeTimeStr, common.BaseDec, common.BitSize)
-	if err != nil {
-		hwlog.RunLog.Errorf("parse timestamp failed, %v", err)
-		return math.MaxUint64
-	}
-	return predicateTime
-}
-
-func (ps *PluginServer) getOldestPod(pods []v1.Pod) *v1.Pod {
-	if len(pods) == 0 {
-		return nil
-	}
-	oldest := pods[0]
-	for _, pod := range pods {
-		hwlog.RunLog.Debugf("pod %s, predicate time: %s", pod.Name, pod.Annotations[common.PodPredicateTime])
-		if getPredicateTimeFromPodAnnotation(&oldest) > getPredicateTimeFromPodAnnotation(&pod) {
-			oldest = pod
-		}
-	}
-	hwlog.RunLog.Debugf("oldest pod %#v, predicate time: %#v", oldest.Name,
-		oldest.Annotations[common.PodPredicateTime])
-	annotation := map[string]string{common.PodPredicateTime: strconv.FormatUint(math.MaxUint64, common.BaseDec)}
-	if err := ps.manager.GetKubeClient().TryUpdatePodCacheAnnotation(&oldest, annotation); err != nil {
-		hwlog.RunLog.Errorf("update pod %s failed, err: %v", oldest.Name, err)
-		return nil
-	}
-	return &oldest
-}
-
 func (ps *PluginServer) updateAllocMap(realAlloc, kltAlloc []string) {
+	realAlloc = replaceInnerDeviceNames(ps.deviceType, realAlloc)
+	kltAlloc = replaceInnerDeviceNames(ps.deviceType, kltAlloc)
 	if common.ParamOption.PresetVDevice {
 		ps.updatePresetAllocMap(realAlloc, kltAlloc)
 	} else {
@@ -553,6 +525,13 @@ func (ps *PluginServer) updatePresetAllocMap(realAlloc, kltAlloc []string) {
 			delete(ps.klt2RealDevMap, id)
 		}
 	}
+	for _, realID := range realAlloc {
+		for kltID, currentRealID := range ps.klt2RealDevMap {
+			if currentRealID == realID {
+				delete(ps.klt2RealDevMap, kltID)
+			}
+		}
+	}
 	for i, id := range kltAlloc {
 		ps.klt2RealDevMap[id] = realAlloc[i]
 	}
@@ -570,6 +549,7 @@ func (ps *PluginServer) GetRealAllocateDevicesFromMap(kltAllocate []string) ([]s
 	if !common.ParamOption.UseVolcanoType {
 		return kltAllocate, nil
 	}
+	kltAllocate = replaceInnerDeviceNames(ps.deviceType, kltAllocate)
 	for _, id := range kltAllocate {
 		realID, exist := ps.klt2RealDevMap[id]
 		if !exist {
@@ -606,7 +586,7 @@ func (ps *PluginServer) GetRealAllocateDevicesFromEnv(pod v1.Pod) []string {
 			// fieldPath is key of annotation updated by volcano,
 			// for example, metadata.annotations['huawei.com/Ascend910']
 			fieldPath := fmt.Sprintf("%s['%s%s']",
-				common.MetaDataAnnotation, api.ResourceNamePrefix, ps.deviceType)
+				common.MetaDataAnnotation, api.ResourceNamePrefix, common.ResolvePublicDeviceType(ps.deviceType))
 			if env.ValueFrom.FieldRef.FieldPath != fieldPath {
 				hwlog.RunLog.Errorf("fieldPath in downward api is different from %v, "+
 					"which may affect the mounting of device", ps.deviceType)
@@ -670,7 +650,8 @@ func (ps *PluginServer) GetKltAndRealAllocateDev(podList []v1.Pod) ([]*common.Po
 		if !exist {
 			continue
 		}
-		if podResource.ResourceName != api.ResourceNamePrefix+ps.deviceType {
+		expectedResourceName := replacePublicDeviceType(ps.deviceType, api.ResourceNamePrefix+ps.deviceType)
+		if podResource.ResourceName != expectedResourceName {
 			hwlog.RunLog.Debugf("podKey %s resource name %s not equal device type %s", podKey,
 				podResource.ResourceName, ps.deviceType)
 			continue
@@ -763,6 +744,111 @@ func (ps *PluginServer) removeVGroup(podDeviceInfo []*common.PodDeviceInfo) sets
 	return noVGroupDevice
 }
 
+// podDevicesMounted reports whether any device the pod asks for is mounted by a container.
+func (ps *PluginServer) podDevicesMounted(pod *v1.Pod) bool {
+	if !common.ParamOption.PresetVDevice {
+		return false
+	}
+	devices, err := common.GetDeviceFromPodAnnotation(pod, ps.deviceType)
+	if err != nil || len(devices) == 0 {
+		return false
+	}
+	_, ids, err := common.GetDeviceListID(devices, "")
+	if err != nil || len(ids) == 0 {
+		return false
+	}
+	holders, ready := deviceHolders(ids)
+	if !ready {
+		return false
+	}
+	for _, id := range ids {
+		if len(holders[id]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// podDevicesReserved reports whether the pod's devices are actively reserved by another pod.
+func (ps *PluginServer) podDevicesReserved(pod *v1.Pod) bool {
+	devices, err := common.GetDeviceFromPodAnnotation(pod, ps.deviceType)
+	if err != nil || len(devices) == 0 {
+		return false
+	}
+	_, ids, err := common.GetDeviceListID(devices, "")
+	if err != nil || len(ids) == 0 {
+		return false
+	}
+	ps.reservationLock.Lock()
+	defer ps.reservationLock.Unlock()
+	for _, id := range ids {
+		reservation, ok := ps.reservations[id]
+		if !ok || reservation.podUID == "" || reservation.podUID == pod.UID {
+			continue
+		}
+		if ps.reservationActive(reservation) {
+			return true
+		}
+	}
+	return false
+}
+
+func countTargetResourceContainers(pod *v1.Pod, deviceType string) int {
+	if pod == nil {
+		return 0
+	}
+	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, common.ResolvePublicDeviceType(deviceType))
+	count := 0
+	for _, container := range pod.Spec.Containers {
+		if val, ok := container.Resources.Limits[v1.ResourceName(annotationTag)]; ok && val.Value() > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+func totalTargetResourceOfPod(pod *v1.Pod, deviceType string) int64 {
+	if pod == nil {
+		return 0
+	}
+	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, common.ResolvePublicDeviceType(deviceType))
+	var total int64
+	for _, container := range pod.Spec.Containers {
+		if val, ok := container.Resources.Limits[v1.ResourceName(annotationTag)]; ok {
+			total += val.Value()
+		}
+	}
+	return total
+}
+
+func podAnnotationMatchesPodSpec(requestDevices []string, deviceType string, pod *v1.Pod) bool {
+	allocateDevice, err := common.GetDeviceFromPodAnnotation(pod, deviceType)
+	if err != nil {
+		return false
+	}
+	if common.IsSupportSoftShareDevice() {
+		aicoreQuotaStr, hasAicoreQuota := pod.Annotations[api.SchedulerSoftShareDevAicoreQuotaKey]
+		if !hasAicoreQuota {
+			hwlog.RunLog.Warnf("pod %s has no aicore quota", pod.Name)
+			return false
+		}
+		aicoreQuota, err := strconv.Atoi(aicoreQuotaStr)
+		if err != nil {
+			hwlog.RunLog.Warnf("pod %s has invalid aicore quota", pod.Name)
+			return false
+		}
+		return aicoreQuota == len(requestDevices)
+	}
+	total := totalTargetResourceOfPod(pod, deviceType)
+	if total <= 0 || int64(len(allocateDevice)) != total || len(requestDevices) == 0 {
+		return false
+	}
+	if countTargetResourceContainers(pod, deviceType) <= 1 {
+		return int64(len(requestDevices)) == total
+	}
+	return int64(len(requestDevices)) <= total
+}
+
 func checkAnnotationAllocateValid(requestDevices []string, deviceType string, pod *v1.Pod, chipAICore int32) bool {
 	if predicateTime, ok := pod.Annotations[common.PodPredicateTime]; ok {
 		if predicateTime == strconv.FormatUint(math.MaxUint64, common.BaseDec) {
@@ -771,24 +857,7 @@ func checkAnnotationAllocateValid(requestDevices []string, deviceType string, po
 		}
 	}
 	if common.ParamOption.PresetVDevice {
-		allocateDevice, err := common.GetDeviceFromPodAnnotation(pod, deviceType)
-		if err != nil {
-			return false
-		}
-		if common.IsSupportSoftShareDevice() {
-			aicoreQuotaStr, hasAicoreQuota := pod.Annotations[api.SchedulerSoftShareDevAicoreQuotaKey]
-			if !hasAicoreQuota {
-				hwlog.RunLog.Warnf("pod %s has no aicore quota", pod.Name)
-				return false
-			}
-			aicoreQuota, err := strconv.Atoi(aicoreQuotaStr)
-			if err != nil {
-				hwlog.RunLog.Warnf("pod %s has invalid aicore quota", pod.Name)
-				return false
-			}
-			return aicoreQuota == len(requestDevices)
-		}
-		return len(allocateDevice) == len(requestDevices)
+		return podAnnotationMatchesPodSpec(requestDevices, deviceType, pod)
 	}
 	// for dynamic segment
 	annotation, err := common.GetPodAnnotationByDeviceType(pod, deviceType)
@@ -877,59 +946,259 @@ func (ps *PluginServer) isValidPhyID(phyID string) bool {
 	return false
 }
 
-func (ps *PluginServer) doWithVolcanoSchedule(requestDevices []string) ([]string, string, error) {
-	ps.podLock.Lock()
-	conditionFunc := func(pod *v1.Pod) bool {
-		return checkAnnotationAllocateValid(requestDevices, ps.deviceType, pod, ps.manager.GetChipAICore())
+var getStrictPodResources = func(validResources map[string]struct{}) (map[string]PodDevice, error) {
+	return NewPodResource().GetPodResourceStrict(validResources)
+}
+
+var volcanoSelectRetries = 4
+var volcanoSelectRetryInterval = 500 * time.Millisecond
+
+type volcanoCandidateState int
+
+const (
+	volcanoCandidateReject volcanoCandidateState = iota
+	volcanoCandidateReady
+	volcanoCandidateMounted
+)
+
+func candidatePodKey(pod *v1.Pod) string {
+	return pod.Namespace + common.UnderLine + pod.Name
+}
+
+func (ps *PluginServer) classifyVolcanoCandidate(pod *v1.Pod, podResources map[string]PodDevice,
+	requestDevices []string) volcanoCandidateState {
+	if pod == nil {
+		return volcanoCandidateReject
 	}
-	var filteredPods = make([]v1.Pod, 0)
-	var allPods = make([]v1.Pod, 0)
-	for i := 0; i < common.GetPodFromInformerTime; i++ {
-		if i == common.GetPodFromInformerTime-1 {
-			// in the last retry, refresh pods through the configured pod channel instead of cache
-			noneCachedPod, err := ps.manager.GetKubeClient().GetActivePodList()
-			if err != nil {
-				hwlog.RunLog.Error("get active pod failed")
-				ps.podLock.Unlock()
-				return nil, "", err
-			}
-			allPods = noneCachedPod
+	specContainers := countTargetResourceContainers(pod, ps.deviceType)
+	if specContainers <= 0 {
+		return volcanoCandidateReject
+	}
+	entry, hasEntry := podResources[candidatePodKey(pod)]
+	if hasEntry {
+		if entry.ResourceName != ps.registeredResourceName() || entry.ContainerCount <= 0 ||
+			entry.ContainerCount >= specContainers {
+			return volcanoCandidateReject
+		}
+		// Later containers of the same pod were bound by an earlier Allocate call.
+		if podAnnotationMatchesPodSpec(requestDevices, ps.deviceType, pod) {
+			return volcanoCandidateReady
+		}
+		return volcanoCandidateReject
+	}
+	if ps.podConsumed(pod.UID) {
+		return volcanoCandidateReject
+	}
+	if !checkAnnotationAllocateValid(requestDevices, ps.deviceType, pod, ps.manager.GetChipAICore()) {
+		return volcanoCandidateReject
+	}
+	if ps.podDevicesReserved(pod) {
+		return volcanoCandidateReject
+	}
+	if ps.podDevicesMounted(pod) {
+		return volcanoCandidateMounted
+	}
+	return volcanoCandidateReady
+}
+
+func podCandidateNames(pods []v1.Pod) []string {
+	names := make([]string, 0, len(pods))
+	for i := range pods {
+		names = append(names, pods[i].Namespace+"/"+pods[i].Name)
+	}
+	return names
+}
+
+func (ps *PluginServer) chooseVolcanoCandidate(requestDevices []string, candidates []v1.Pod,
+	states map[string]volcanoCandidateState) (*v1.Pod, error) {
+	clean := make([]v1.Pod, 0, len(candidates))
+	mounted := make([]v1.Pod, 0)
+	for i := range candidates {
+		if states[candidatePodKey(&candidates[i])] == volcanoCandidateMounted {
+			mounted = append(mounted, candidates[i])
 		} else {
-			allPods = ps.manager.GetKubeClient().GetActivePodListCache()
+			clean = append(clean, candidates[i])
 		}
-		filteredPods = common.FilterPods(allPods, ps.deviceType, conditionFunc)
-		if len(filteredPods) != 0 {
-			break
-		}
-		hwlog.RunLog.Warnf("no pod passed the filter, request device: %v, retry: %d", requestDevices, i)
-		time.Sleep(time.Second)
 	}
-	oldestPod := ps.getOldestPod(filteredPods)
+	if len(clean) > 1 {
+		return nil, fmt.Errorf("ambiguous pod candidates for request %v: %v", requestDevices, podCandidateNames(clean))
+	}
+	if len(clean) == 1 {
+		return &clean[0], nil
+	}
+	if len(mounted) > 1 {
+		return nil, fmt.Errorf("ambiguous pod candidates for request %v: %v", requestDevices, podCandidateNames(mounted))
+	}
+	if len(mounted) == 1 {
+		hwlog.RunLog.Warnf("volcano candidate %s/%s devices are mounted by old containers, bind for allocate retry",
+			mounted[0].Namespace, mounted[0].Name)
+		return &mounted[0], nil
+	}
+	return nil, nil
+}
+
+func (ps *PluginServer) describeNoVolcanoCandidate(pods []v1.Pod, podResources map[string]PodDevice,
+	requestDevices []string) string {
+	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, common.ResolvePublicDeviceType(ps.deviceType))
+	var unannotated, allocated, consumed, mismatch, reserved []string
+	for i := range pods {
+		pod := &pods[i]
+		if totalTargetResourceOfPod(pod, ps.deviceType) <= 0 {
+			continue
+		}
+		if pod.DeletionTimestamp != nil || pod.Status.Reason == "UnexpectedAdmissionError" {
+			continue
+		}
+		name := pod.Namespace + "/" + pod.Name
+		if _, ok := pod.Annotations[annotationTag]; !ok {
+			scheduler := pod.Spec.SchedulerName
+			if scheduler == "" {
+				scheduler = "default-scheduler"
+			}
+			unannotated = append(unannotated, fmt.Sprintf("%s(scheduler=%s)", name, scheduler))
+			continue
+		}
+		specContainers := countTargetResourceContainers(pod, ps.deviceType)
+		if entry, ok := podResources[candidatePodKey(pod)]; ok {
+			if entry.ResourceName != ps.registeredResourceName() || entry.ContainerCount <= 0 ||
+				entry.ContainerCount >= specContainers {
+				allocated = append(allocated, name)
+			} else {
+				mismatch = append(mismatch, name)
+			}
+			continue
+		}
+		if ps.podConsumed(pod.UID) {
+			consumed = append(consumed, name)
+			continue
+		}
+		if !checkAnnotationAllocateValid(requestDevices, ps.deviceType, pod, ps.manager.GetChipAICore()) {
+			mismatch = append(mismatch, name)
+			continue
+		}
+		if ps.podDevicesReserved(pod) {
+			reserved = append(reserved, name)
+		}
+	}
+	var parts []string
+	if len(unannotated) > 0 {
+		parts = append(parts, fmt.Sprintf("pods without annotation %s: %v", annotationTag, unannotated))
+	}
+	if len(allocated) > 0 {
+		parts = append(parts, fmt.Sprintf("pods already allocated by kubelet: %v", allocated))
+	}
+	if len(consumed) > 0 {
+		parts = append(parts, fmt.Sprintf("pods already consumed: %v", consumed))
+	}
+	if len(mismatch) > 0 {
+		parts = append(parts, fmt.Sprintf("pods whose annotation does not match request or spec: %v", mismatch))
+	}
+	if len(reserved) > 0 {
+		parts = append(parts, fmt.Sprintf("pods with devices reserved by another pod: %v", reserved))
+	}
+	if len(unannotated) > 0 {
+		return fmt.Sprintf("no annotated pod candidate for request %v: %s", requestDevices, strings.Join(parts, "; "))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("no pending pod candidate for request %v", requestDevices)
+	}
+	return fmt.Sprintf("no pending pod candidate for request %v: %s", requestDevices, strings.Join(parts, "; "))
+}
+
+func (ps *PluginServer) rollbackVolcanoPod(pod *v1.Pod) {
+	if pod == nil {
+		return
+	}
+	ps.unmarkPodConsumed(pod.UID)
+	annotation := map[string]string{common.PodPredicateTime: pod.Annotations[common.PodPredicateTime]}
+	if err := ps.manager.GetKubeClient().TryUpdatePodCacheAnnotation(pod, annotation); err != nil {
+		hwlog.RunLog.Errorf("restore predicate time for pod %s/%s failed, err: %v",
+			pod.Namespace, pod.Name, err)
+	}
+}
+
+func (ps *PluginServer) bindVolcanoPod(pod *v1.Pod) (*v1.Pod, error) {
+	selected := pod.DeepCopy()
+	ps.markPodConsumed(selected.UID)
+	annotation := map[string]string{common.PodPredicateTime: strconv.FormatUint(math.MaxUint64, common.BaseDec)}
+	if err := ps.manager.GetKubeClient().TryUpdatePodCacheAnnotation(selected, annotation); err != nil {
+		hwlog.RunLog.Errorf("update pod %s failed, err: %v", selected.Name, err)
+		ps.rollbackVolcanoPod(selected)
+		return nil, fmt.Errorf("update predicate time for pod %s/%s failed: %w", selected.Namespace, selected.Name, err)
+	}
+	return selected, nil
+}
+
+func (ps *PluginServer) selectVolcanoPod(requestDevices []string) (*v1.Pod, error) {
+	retries := volcanoSelectRetries
+	if retries < 1 {
+		retries = 1
+	}
+	validResources := map[string]struct{}{ps.registeredResourceName(): {}}
+	var lastErr error
+	for i := 0; i < retries; i++ {
+		pods, err := ps.manager.GetKubeClient().GetKubeletActivePodList()
+		if err != nil {
+			lastErr = fmt.Errorf("get kubelet active pod list failed: %w", err)
+		} else {
+			podResources, resourceErr := getStrictPodResources(validResources)
+			if resourceErr != nil {
+				lastErr = fmt.Errorf("get strict pod resources failed: %w", resourceErr)
+			} else {
+				states := make(map[string]volcanoCandidateState)
+				candidates := common.FilterPods(pods, ps.deviceType, func(pod *v1.Pod) bool {
+					state := ps.classifyVolcanoCandidate(pod, podResources, requestDevices)
+					if state == volcanoCandidateReject {
+						return false
+					}
+					states[candidatePodKey(pod)] = state
+					return true
+				})
+				chosen, chooseErr := ps.chooseVolcanoCandidate(requestDevices, candidates, states)
+				if chooseErr != nil {
+					return nil, chooseErr
+				}
+				if chosen != nil {
+					return ps.bindVolcanoPod(chosen)
+				}
+				lastErr = fmt.Errorf("%s", ps.describeNoVolcanoCandidate(pods, podResources, requestDevices))
+			}
+		}
+		if i < retries-1 {
+			hwlog.RunLog.Warnf("volcano pod selection retry %d: %v", i+1, lastErr)
+			time.Sleep(volcanoSelectRetryInterval)
+		}
+	}
+	return nil, lastErr
+}
+
+func (ps *PluginServer) doWithVolcanoSchedule(requestDevices []string) ([]string, string, *v1.Pod, error) {
+	ps.podLock.Lock()
+	boundPod, err := ps.selectVolcanoPod(requestDevices)
 	ps.podLock.Unlock()
-	if oldestPod == nil {
-		return nil, "", fmt.Errorf("not get valid pod")
+	if err != nil {
+		return nil, "", nil, err
 	}
 	var allocateDevices []string
-	var err error
 	if !common.ParamOption.PresetVDevice {
 		common.LockAllDeviceInfo()
-		allocateDevices, err = ps.getAICoreFromPodAnnotation(oldestPod, ps.deviceType)
+		allocateDevices, err = ps.getAICoreFromPodAnnotation(boundPod, ps.deviceType)
 		common.UnlockAllDeviceInfo()
 	} else {
-		allocateDevices, err = common.GetDeviceFromPodAnnotation(oldestPod, ps.deviceType)
+		allocateDevices, err = common.GetDeviceFromPodAnnotation(boundPod, ps.deviceType)
 	}
 	if err != nil {
-		return nil, "", err
+		ps.rollbackVolcanoPod(boundPod)
+		return nil, "", nil, err
 	}
 	hwlog.RunLog.Infof("vol found: %#v", allocateDevices)
-	ps.updateAllocMap(allocateDevices, requestDevices)
-	npuInfoConfigDir := ps.getNPUInfoConfigDirFromPod(oldestPod, allocateDevices)
+	npuInfoConfigDir := ps.getNPUInfoConfigDirFromPod(boundPod, allocateDevices)
 	if npuInfoConfigDir != "" {
-		podKey := fmt.Sprintf("%s/%s", oldestPod.Namespace, oldestPod.Name)
-		jobName := common.GetJobNameOfPod(oldestPod)
-		ps.softShareJobs.Store(podKey, oldestPod.Namespace+"."+jobName)
+		podKey := fmt.Sprintf("%s/%s", boundPod.Namespace, boundPod.Name)
+		jobName := common.GetJobNameOfPod(boundPod)
+		ps.softShareJobs.Store(podKey, boundPod.Namespace+"."+jobName)
 	}
-	return allocateDevices, npuInfoConfigDir, nil
+	return allocateDevices, npuInfoConfigDir, boundPod, nil
 }
 
 func (ps *PluginServer) getValidLogicDeviceID(devices []string) (int, error) {
@@ -1083,10 +1352,10 @@ func (ps *PluginServer) getNPUInfoConfigDirFromPod(pod *v1.Pod, devices []string
 	return npuInfoConfigDir
 }
 
-func (ps *PluginServer) useVolcano(requestDevices []string) ([]string, string, error) {
+func (ps *PluginServer) useVolcano(requestDevices []string) ([]string, string, *v1.Pod, error) {
 	// if virtual device, allocate by k8s
 	if common.IsVirtualDev(ps.deviceType) {
-		return requestDevices, "", nil
+		return requestDevices, "", nil, nil
 	}
 	return ps.doWithVolcanoSchedule(requestDevices)
 }
@@ -1174,11 +1443,49 @@ func getDeviceContainerPath(hostPath string) string {
 	return hostPath
 }
 
+var driverMountPaths = []string{
+	"/usr/local/Ascend/driver",
+	"/usr/local/dcmi",
+	"/usr/local/bin/npu-smi",
+	"/usr/local/sbin/npu-smi",
+}
+var driverMountOnce sync.Once
+
+func initDriverMountPaths() {
+	configured := os.Getenv("DP_DRIVER_MOUNT_PATHS")
+	if configured == "" {
+		return
+	}
+	paths := make([]string, 0)
+	for _, path := range strings.Split(configured, ",") {
+		if path = strings.TrimSpace(path); path != "" {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) > 0 {
+		driverMountPaths = paths
+	}
+}
+
+func mountDriverTools(resp *v1beta1.ContainerAllocateResponse) {
+	driverMountOnce.Do(initDriverMountPaths)
+	for _, path := range driverMountPaths {
+		resp.Mounts = append(resp.Mounts, &v1beta1.Mount{
+			HostPath:      path,
+			ContainerPath: path,
+			ReadOnly:      true,
+		})
+	}
+	hwlog.RunLog.Infof("origin mount: ascend driver/tools mounts injected, total mounts=%d", len(resp.Mounts))
+}
+
 func (ps *PluginServer) setNPUDeviceMount(resp *v1beta1.ContainerAllocateResponse, ascendVisibleDevices []int) {
 	if !common.ParamOption.UseAscendDocker {
 		hwlog.RunLog.Info("device-plugin will use origin mount way")
 		mountDefaultDevice(resp, ps.defaultDevs)
 		mountDevice(resp, ascendVisibleDevices, ps.ascendRuntimeOptions)
+		mountDriverTools(resp)
+		common.SetAscendRuntimeEnv(ascendVisibleDevices, ps.ascendRuntimeOptions, resp)
 		return
 	}
 	common.SetAscendRuntimeEnv(ascendVisibleDevices, ps.ascendRuntimeOptions, resp)
@@ -1323,7 +1630,7 @@ func (ps *PluginServer) Allocate(ctx context.Context, requests *v1beta1.Allocate
 	resps := new(v1beta1.AllocateResponse)
 	for _, rqt := range requests.ContainerRequests {
 		var err error
-		allocateDevices := customname.ReplaceDeviceInnerName(ps.deviceType, rqt.DevicesIDs)
+		allocateDevices := replaceInnerDeviceNames(ps.deviceType, rqt.DevicesIDs)
 		if !common.ParamOption.PresetVDevice {
 			hwlog.RunLog.Infof("request num: %d", len(rqt.DevicesIDs))
 		} else if common.IsSupportSoftShareDevice() {
@@ -1334,11 +1641,12 @@ func (ps *PluginServer) Allocate(ctx context.Context, requests *v1beta1.Allocate
 		hwlog.RunLog.Debugf("len(allocateDevices)=%d, len(allNPUInfo.AllDevs)=%d",
 			len(allocateDevices), len(allNPUInfo.AllDevs))
 		var npuInfoConfigDir string
+		var allocatedPod *v1.Pod
 		usePodAnnotation := false
 		if (len(allocateDevices) != len(allNPUInfo.AllDevs) || !common.ParamOption.PresetVDevice ||
 			common.IsSupportSoftShareDevice()) && common.ParamOption.UseVolcanoType {
 			usePodAnnotation = true
-			allocateDevices, npuInfoConfigDir, err = ps.useVolcano(rqt.DevicesIDs)
+			allocateDevices, npuInfoConfigDir, allocatedPod, err = ps.useVolcano(rqt.DevicesIDs)
 			if err != nil {
 				hwlog.RunLog.Error(err)
 				return nil, err
@@ -1346,12 +1654,26 @@ func (ps *PluginServer) Allocate(ctx context.Context, requests *v1beta1.Allocate
 		}
 		_, ascendVisibleDevices, err := common.GetDeviceListID(allocateDevices, ps.ascendRuntimeOptions)
 		if err != nil {
+			ps.rollbackVolcanoPod(allocatedPod)
 			hwlog.RunLog.Error(err)
 			return nil, err
 		}
 
 		// Determine final ID type based on device type
 		finalVisibleDevices := getFinalVisibleDevices(ascendVisibleDevices, allNPUInfo, usePodAnnotation)
+		var allocatedPodUID types.UID
+		if allocatedPod != nil {
+			allocatedPodUID = allocatedPod.UID
+		}
+		if guardErr := ps.guardDeviceAllocation(finalVisibleDevices, allocatedPodUID,
+			requestSignature(rqt.DevicesIDs)); guardErr != nil {
+			hwlog.RunLog.Error(guardErr)
+			ps.rollbackVolcanoPod(allocatedPod)
+			return nil, guardErr
+		}
+		if usePodAnnotation {
+			ps.updateAllocMap(allocateDevices, rqt.DevicesIDs)
+		}
 		resp := new(v1beta1.ContainerAllocateResponse)
 		ps.mountShareDeviceConfig(resp, finalVisibleDevices, npuInfoConfigDir)
 		ps.setNPUDeviceMount(resp, finalVisibleDevices)
@@ -1424,6 +1746,7 @@ func NewPluginServer(deviceType string, devices []*common.NpuDevice, defaultDevs
 		manager:        manager,
 		deviceSyncStat: common.NewSendStats(common.DefaultSendRecordLength),
 		podLock:        sync.Mutex{},
+		reservations:   make(map[int]deviceReservation),
 	}
 	ps.restartTimes.Store(0)
 	ps.deepCopyDevice(devices)

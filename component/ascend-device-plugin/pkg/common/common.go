@@ -42,7 +42,8 @@ import (
 )
 
 var (
-	dpRegexp = map[string]*regexp.Regexp{
+	publicTypeResolver func(string) string
+	dpRegexp           = map[string]*regexp.Regexp{
 		"nodeName":              regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`),
 		"namespace":             regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`),
 		"fullPodName":           regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`),
@@ -60,6 +61,19 @@ var (
 const (
 	maxVnpuID = 99
 )
+
+// SetPublicTypeResolver sets the resolver used for customized device annotation names.
+func SetPublicTypeResolver(resolver func(string) string) {
+	publicTypeResolver = resolver
+}
+
+// ResolvePublicDeviceType resolves a device type to its customized public name.
+func ResolvePublicDeviceType(deviceType string) string {
+	if publicTypeResolver == nil {
+		return deviceType
+	}
+	return publicTypeResolver(deviceType)
+}
 
 // ServerInfo used for pass parameters
 type ServerInfo struct {
@@ -173,7 +187,7 @@ func GetPodAnnotationByDeviceType(pod *v1.Pod, deviceType string) (string, error
 	if pod == nil {
 		return "", fmt.Errorf("invalid pod")
 	}
-	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, deviceType)
+	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, ResolvePublicDeviceType(deviceType))
 	annotation, exist := pod.Annotations[annotationTag]
 	if !exist {
 		return "", fmt.Errorf("cannot find the annotation")
@@ -333,7 +347,7 @@ func getNPUResourceNumOfPod(pod *v1.Pod, deviceType string) int64 {
 		return int64(0)
 	}
 	var total int64
-	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, deviceType)
+	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, ResolvePublicDeviceType(deviceType))
 	for _, container := range containers {
 		val, ok := container.Resources.Limits[v1.ResourceName(annotationTag)]
 		if !ok {
@@ -353,7 +367,7 @@ func isAscendAssignedPod(pod *v1.Pod, deviceType string) bool {
 	if IsVirtualDev(deviceType) {
 		return true
 	}
-	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, deviceType)
+	annotationTag := fmt.Sprintf("%s%s", api.ResourceNamePrefix, ResolvePublicDeviceType(deviceType))
 	if _, ok := pod.ObjectMeta.Annotations[annotationTag]; !ok {
 		hwlog.RunLog.Debugf("no assigned flag, pod Name: %s, pod NameSpace: %s", pod.Name, pod.Namespace)
 		return false

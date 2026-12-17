@@ -19,8 +19,8 @@ const (
 	consumedPodTTL       = 30 * time.Minute
 )
 
-var guardWaitRetries = 8
-var guardWaitInterval = 500 * time.Millisecond
+var guardWaitRetries = 12
+var guardWaitInterval = time.Second
 
 var deviceHolders = duplicatedetector.DeviceHolders
 var freshDeviceHolders = duplicatedetector.DeviceHoldersFresh
